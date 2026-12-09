@@ -1,22 +1,18 @@
-//! Steps 4 and 5 (companies and decision makers) plus the public Segments Explorer.
+//! Steps 4 and 5: companies and decision makers.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::explore::{self, EMPLOYEE_RANGES, Profile, RESEARCHER, is_directory, load_project};
-use super::{directory, places};
-use super::linkedin;
+use super::directory;
 use super::sdk::Call;
-use super::x;
 use super::{Ctx, Outcome};
 use crate::mail;
 use crate::models::{Company, Project, Segment};
 use crate::routes::util_input;
-use crate::social;
 
 /// Project-wide ICP limits from `project_settings.targeting`.
 #[derive(Debug, Default, Deserialize)]
@@ -179,15 +175,8 @@ async fn find_companies(ctx: &Ctx, project: &Project, profile: &Profile, segment
     }));
     let turns = if count > 12 { 20 } else { 14 };
     let mut call = Call::research(RESEARCHER, prompt, schema, turns);
-    call.hiring = true;
     if directory::has_companies(ctx.db()).await? {
         call.directory = Some(project.id);
-        call.lookalikes = crate::lookalikes::has_seeds(ctx.db(), project.id).await?;
-    }
-    if let Some(org_id) = project.org_id
-        && places::available(ctx.db(), org_id).await?
-    {
-        call.places = Some((org_id, project.id));
     }
     let list: CompanyList = ctx.ask(&call).await?;
     ctx.log(format!("scoring fit for {} domains…", list.companies.len())).await?;
@@ -265,27 +254,11 @@ struct FoundPerson {
     email: String,
     email_source: String,
     linkedin_url: String,
-    linkedin_provider_id: String,
     x_url: String,
     city: String,
     country_code: String,
     hook: String,
     facts: Vec<String>,
-}
-
-/// The project's LinkedIn account, when it has one connected through Unipile.
-async fn linkedin_account(ctx: &Ctx, project: &Project) -> anyhow::Result<Option<Arc<crate::unipile::Unipile>>> {
-    let Some(accounts) = social::accounts(ctx.db(), project.id).await? else { return Ok(None) };
-    if accounts.unipile_token_enc.is_empty() {
-        return Ok(None);
-    }
-    match accounts.unipile(&ctx.state.cfg.app_secret) {
-        Ok(u) => Ok(Some(Arc::new(u))),
-        Err(e) => {
-            ctx.log(format!("searching without LinkedIn: {}…", e.message())).await?;
-            Ok(None)
-        }
-    }
 }
 
 pub async fn find_people_for_top_segment(ctx: &Ctx, project_id: Uuid, cap: usize) -> anyhow::Result<()> {
@@ -297,13 +270,12 @@ pub async fn find_people_for_top_segment(ctx: &Ctx, project_id: Uuid, cap: usize
     Ok(())
 }
 
-/// Companies of the segment that haven't been searched for people yet, the highest lead score first (score.rs), then the
-/// agent's own fit. Small shops often have one findable person, so take one company per wanted lead. The search stops
+/// Companies of the segment that haven't been searched for people yet, the agent's own fit first. Small shops often have one findable person, so take one company per wanted lead. The search stops
 /// early once `cap` is reached.
 async fn best_companies(db: &sqlx::PgPool, segment_id: Uuid, cap: usize) -> anyhow::Result<Vec<Company>> {
     let limit = cap.max(3) as i64;
     Ok(sqlx::query_as::<_, Company>(
-        "select * from companies where segment_id = $1 and status = 'new' order by score desc, fit_score desc, created_at limit $2",
+        "select * from companies where segment_id = $1 and status = 'new' order by fit_score desc, created_at limit $2",
     )
     .bind(segment_id)
     .bind(limit)
@@ -351,7 +323,6 @@ pub(super) async fn find_people(
                 "email": {"type": "string"},
                 "email_source": {"type": "string", "enum": ["published", "pattern"]},
                 "linkedin_url": {"type": "string"},
-                "linkedin_provider_id": {"type": "string", "description": "the provider id LinkedIn search gave, else \"\""},
                 "x_url": {"type": "string", "description": "their X (Twitter) profile, e.g. https://x.com/handle"},
                 "city": {"type": "string"},
                 "country_code": {"type": "string"},
@@ -363,15 +334,7 @@ pub(super) async fn find_people(
         "required": ["people"]
     });
 
-    let linkedin = linkedin_account(ctx, project).await?;
-    let how = if linkedin.is_some() {
-        "Search LinkedIn first with mcp__linkedin__people: the company's name, and the preferred roles as titles joined with OR. It \
-         finds the people who work there now, so prefer it to searching the web for people. Copy linkedin_url and linkedin_provider_id \
-         from its results. When LinkedIn finds nobody, check the company's team, about and contact pages. Use 2 to 4 tool calls per company."
-    } else {
-        "Check the company's team, about and contact pages, and search for \"<company name> owner\" or \"site:linkedin.com/in <company \
-         name>\". Use 2 to 3 tool calls per company."
-    };
+    let how = "Check the company's team, about and contact pages, and search for \"<company name> owner\" or \"site:linkedin.com/in <company \n         name>\". Use 2 to 3 tool calls per company.";
 
     let mut saved = 0;
     for batch in companies.chunks(3) {
@@ -413,12 +376,7 @@ pub(super) async fn find_people(
             profile.brief(project.domain.as_deref()),
             segment.name,
         );
-        let mut call = Call { hiring: true, ..Call::research(RESEARCHER, prompt, schema.clone(), 14) };
-        // These replace the X tools, which find far fewer of the people who run a company.
-        if let Some(unipile) = &linkedin {
-            call.servers.insert("linkedin".into(), linkedin::people_server(unipile.clone(), ctx.db().clone()));
-            call.server_tools.extend([linkedin::PEOPLE.to_string(), linkedin::PROFILE.to_string()]);
-        }
+        let call = Call::research(RESEARCHER, prompt, schema.clone(), 14);
         let found: PeopleList = ctx.ask(&call).await?;
 
         let mut per_company: HashMap<Uuid, usize> = HashMap::new();
@@ -451,8 +409,8 @@ pub(super) async fn find_people(
             }
             let inserted = sqlx::query(
                 "insert into leads (project_id, segment_id, company_id, full_name, first_name, last_name, title, email, email_status,
-                                    linkedin_url, x_url, company_name, company_domain, city, country_code, personalization, linkedin_provider_id)
-                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                                    linkedin_url, x_url, company_name, company_domain, city, country_code, personalization)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
                  on conflict (project_id, email) do nothing",
             )
             .bind(project.id)
@@ -471,7 +429,6 @@ pub(super) async fn find_people(
             .bind(&lead.city)
             .bind(&lead.country_code)
             .bind(&lead.personalization)
-            .bind(&lead.linkedin_provider_id)
             .execute(ctx.db())
             .await?;
             if inserted.rows_affected() > 0 {
@@ -501,7 +458,6 @@ struct NewLead {
     email: String,
     email_status: &'static str,
     linkedin_url: String,
-    linkedin_provider_id: String,
     x_url: String,
     city: String,
     country_code: String,
@@ -539,8 +495,7 @@ fn shape_lead(p: FoundPerson, company: &Company) -> Option<NewLead> {
         email,
         email_status: if published { "found" } else { "guessed" },
         linkedin_url: p.linkedin_url.trim().to_string(),
-        linkedin_provider_id: p.linkedin_provider_id.trim().to_string(),
-        x_url: x::profile_url(&p.x_url),
+        x_url: p.x_url.trim().to_string(),
         city: if p.city.trim().is_empty() { company.city.clone() } else { p.city.trim().to_string() },
         country_code: if p.country_code.trim().is_empty() { company.country_code.clone() } else { p.country_code.trim().to_uppercase() },
         personalization: json!({"hook": p.hook.trim(), "facts": p.facts}),
@@ -563,7 +518,7 @@ pub async fn find_people_run(ctx: &Ctx) -> anyhow::Result<Outcome> {
     let max_per = input.max_per_company.unwrap_or(2).clamp(1, 5);
     let (companies, cap) = match input.company_ids {
         Some(ids) => {
-            let companies = sqlx::query_as::<_, Company>("select * from companies where project_id = $1 and id = any($2) order by score desc, fit_score desc")
+            let companies = sqlx::query_as::<_, Company>("select * from companies where project_id = $1 and id = any($2) order by fit_score desc")
                 .bind(project.id)
                 .bind(&ids)
                 .fetch_all(ctx.db())
@@ -578,84 +533,3 @@ pub async fn find_people_run(ctx: &Ctx) -> anyhow::Result<Outcome> {
     Ok(Outcome::new(format!("Found {saved} decision makers")))
 }
 
-#[derive(Deserialize)]
-struct ExplorerInput {
-    query: String,
-    country: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
-struct ExplorerCompany {
-    domain: String,
-    name: String,
-    description: String,
-    city: String,
-    country_code: String,
-    employees: String,
-    fit_reason: String,
-}
-
-#[derive(Deserialize)]
-struct ExplorerList {
-    companies: Vec<ExplorerCompany>,
-}
-
-pub async fn explorer_run(ctx: &Ctx) -> anyhow::Result<Outcome> {
-    let input: ExplorerInput = ctx.input()?;
-    let place = input.country.as_deref().filter(|c| !c.trim().is_empty()).map(|c| format!(" in {}", c.trim())).unwrap_or_default();
-    ctx.log(format!("building search queries for \"{}\"…", input.query.trim())).await?;
-    let prompt = format!(
-        "Find up to 20 real companies that match this description: \"{}\"{place}.\n\
-         Search business directories, \"best ... in <city>\" lists, association member lists and maps-style searches. Only include \
-         companies with their own website. For each: domain, name, description, city, country_code, employees (best estimate) and \
-         fit_reason (one sentence on why it matches).",
-        input.query.trim()
-    );
-    let schema = company_schema(json!({"fit_reason": {"type": "string"}}));
-    let list: ExplorerList = ctx.ask(&Call::research(RESEARCHER, prompt, schema, 12)).await?;
-
-    let mut seen = HashSet::new();
-    let results: Vec<ExplorerCompany> = list
-        .companies
-        .into_iter()
-        .filter_map(|mut c| {
-            let domain = util_input::domain(&c.domain)?;
-            (!is_directory(&domain) && seen.insert(domain.clone())).then(|| {
-                c.domain = domain;
-                c.country_code = c.country_code.trim().to_uppercase();
-                c
-            })
-        })
-        .collect();
-    ctx.log(format!("found {} companies…", results.len())).await?;
-    Ok(Outcome { message: format!("Found {} companies", results.len()), output: json!({"results": results}) })
-}
-
-#[cfg(test)]
-mod tests {
-    use sqlx::PgPool;
-    use uuid::Uuid;
-
-    // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn autopilot_works_the_highest_scoring_companies_first(db: PgPool) {
-        let project: Uuid = sqlx::query_scalar("insert into projects default values returning id").fetch_one(&db).await.unwrap();
-        let segment: Uuid = sqlx::query_scalar("insert into segments (project_id, name) values ($1, 'C') returning id").bind(project).fetch_one(&db).await.unwrap();
-        for (domain, score, fit, status) in [("warm.com", 70, 40, "new"), ("best-fit.com", 20, 95, "new"), ("hot.com", 90, 10, "new"), ("done.com", 99, 99, "people_found")] {
-            sqlx::query("insert into companies (project_id, segment_id, domain, score, fit_score, status) values ($1, $2, $3, $4, $5, $6)")
-                .bind(project)
-                .bind(segment)
-                .bind(domain)
-                .bind(score as i16)
-                .bind(fit)
-                .bind(status)
-                .execute(&db)
-                .await
-                .unwrap();
-        }
-        let picked: Vec<String> = super::best_companies(&db, segment, 3).await.unwrap().into_iter().map(|c| c.domain).collect();
-        assert_eq!(picked, ["hot.com", "warm.com", "best-fit.com"]);
-    }
-}

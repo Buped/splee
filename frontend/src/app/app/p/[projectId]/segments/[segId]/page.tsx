@@ -12,8 +12,6 @@ import { EmailsView } from "@/components/app/work/emails-view";
 import { LeadsView } from "@/components/app/work/leads-view";
 import { AbTestCard } from "@/components/app/work/ab-test";
 import { MyCopyCard } from "@/components/app/work/my-copy";
-import { AdAudiencesCard } from "@/components/app/work/ad-audiences";
-import { ImportedSequence } from "@/components/app/work/imported-sequence";
 import { SendStateCard } from "@/components/app/work/send-state-card";
 import { type Kpi, KpiCard, replyRate } from "@/components/app/work/kpi-card";
 import { isActive, RunProgress, useProjectRuns } from "@/components/app/work/run-progress";
@@ -25,8 +23,6 @@ import { FollowUpsCard } from "@/components/app/work/follow-ups-card";
 import { SendHoursCard } from "@/components/app/work/send-hours-card";
 import { LanguageCard } from "@/components/app/work/language-card";
 import { TrackingCard } from "@/components/app/work/tracking-card";
-import { LeadPagesCard } from "@/components/app/work/lead-page";
-import { InsightsCard } from "@/components/app/work/insights";
 import { LoadError, MicroLabel, toastError } from "@/components/app/work/states";
 import { FitScore, SegmentIcon, SegmentStatusDot } from "@/components/app/work/status";
 import { Button } from "@/components/ui/button";
@@ -136,7 +132,6 @@ export default function SegmentPage({ params }: PageProps<"/app/p/[projectId]/se
         ) : (
           <Pipeline segment={segment} busy={!!run} />
         )}
-        {segment.replies > 0 && <InsightsCard segment={segment} />}
         <Tabs
           value={tab}
           onChange={setTab}
@@ -152,17 +147,14 @@ export default function SegmentPage({ params }: PageProps<"/app/p/[projectId]/se
         {/* Keyed on the content so the form picks up fields the agent fills in after "Describe it". Hidden rather than
             unmounted on the other tabs, so a look at the leads doesn't throw away unsaved edits. */}
         <div hidden={tab !== "details"} className="flex flex-col gap-4">
-          <ImportedSequence segmentId={segId} />
           <MyCopyCard scope={{ kind: "campaign", segmentId: segId }} />
           <AbTestCard segmentId={segId} />
           <FollowUpsCard key={JSON.stringify(segment.follow_ups)} segment={segment} />
-          <AdAudiencesCard projectId={projectId} segmentId={segId} />
           <SendHoursCard key={JSON.stringify([segment.send_days, segment.send_start_hour, segment.send_end_hour])} segment={segment} />
           <DailyLimitCard key={segment.daily_limit ?? "none"} segment={segment} />
           <MailboxesCard segment={segment} />
           <LanguageCard segment={segment} />
           <TrackingCard segment={segment} />
-          <LeadPagesCard segment={segment} />
           <SegmentEditor key={editorKey(segment)} segment={segment} />
         </div>
         {tab === "companies" && <CompaniesTable projectId={projectId} segmentId={segId} />}

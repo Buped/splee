@@ -8,7 +8,7 @@ import { MicroLabel } from "@/components/app/work/states";
 import { Field, NumberInput, Switch } from "@/components/ui/form";
 import { Skeleton } from "@/components/ui/misc";
 import { fetcher } from "@/hooks/use-me";
-import { mailboxFamily, SIGN_IN_LABEL, todayLimit } from "@/lib/mailbox";
+import { mailboxFamily, FAMILY_LABEL, todayLimit } from "@/lib/mailbox";
 import type { Mailbox, MonthlyCap, ProjectSettings } from "@/lib/types";
 import { money, num } from "@/lib/utils";
 
@@ -235,7 +235,7 @@ export default function DailyLimitPage() {
                 <p className="text-sm text-muted-foreground">
                   {missing.length === 2
                     ? `None of ${whose} are on Google or Microsoft, so this changes nothing until you `
-                    : `None of ${whose} are on ${SIGN_IN_LABEL[missing[0]]}, so leads on ${SIGN_IN_LABEL[missing[0]]} get first emails from whichever mailbox has room until you `}
+                    : `None of ${whose} are on ${FAMILY_LABEL[missing[0]]}, so leads on ${FAMILY_LABEL[missing[0]]} get first emails from whichever mailbox has room until you `}
                   {pickable ? (
                     "pick one under Send from"
                   ) : (

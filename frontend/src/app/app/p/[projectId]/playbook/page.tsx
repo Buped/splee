@@ -5,7 +5,6 @@ import { BookMarked, Loader2, RefreshCw } from "lucide-react";
 import useSWR from "swr";
 import { PageBody, PageHeader } from "@/components/app/page-header";
 import { CopyButton } from "@/components/app/settings/copy-button";
-import { RampsPanel } from "@/components/app/work/ramps";
 import { LoadError, MicroLabel, toastError } from "@/components/app/work/states";
 import { Button } from "@/components/ui/button";
 import { Card, EmptyState, Skeleton } from "@/components/ui/misc";
@@ -14,21 +13,17 @@ import { api } from "@/lib/api";
 import type { Playbook, PlaybookSources, PlaybookView } from "@/lib/types";
 import { plural, timeAgo } from "@/lib/utils";
 
-/** What it read, like "2 wins, 1 loss, 1 battlecard and 3 coached calls". */
+/** What it read, like "the buyer profile and 3 emails that got a hot reply". */
 function readFrom(s: PlaybookSources) {
   const parts = [
     s.profile && "the buyer profile",
-    s.won > 0 && plural(s.won, "win"),
-    s.lost > 0 && plural(s.lost, "loss", "losses"),
-    s.battlecards > 0 && plural(s.battlecards, "battlecard"),
     s.campaigns > 0 && `insights on ${plural(s.campaigns, "campaign")}`,
-    s.calls > 0 && plural(s.calls, "coached call"),
     s.emails > 0 && plural(s.emails, "email that got a hot reply", "emails that got a hot reply"),
   ].filter((p): p is string => !!p);
   return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : (parts[0] ?? "nothing yet");
 }
 
-const total = (s: PlaybookSources) => s.won + s.lost + s.battlecards + s.campaigns + s.calls + s.emails + (s.profile ? 1 : 0);
+const total = (s: PlaybookSources) => s.campaigns + s.emails + (s.profile ? 1 : 0);
 
 /** The playbook as markdown, for a wiki or a doc. */
 function markdown(p: Playbook) {
@@ -53,11 +48,11 @@ function markdown(p: Playbook) {
     p.emails.map((e) => `- ${e.lesson}${e.example ? `, like "${e.example}"` : ""}`),
   );
   section(
-    "How deals get won",
+    "What works",
     p.winning.map((w) => `- ${w}`),
   );
   section(
-    "What loses deals",
+    "What to avoid",
     p.pitfalls.map((w) => `- ${w}`),
   );
   return out.join("\n");
@@ -157,17 +152,17 @@ function Document({ p }: { p: Playbook }) {
         </Section>
       )}
       {(p.winning.length > 0 || p.pitfalls.length > 0) && (
-        <Section title="How deals are won and lost">
+        <Section title="What works and what to avoid">
           <div className="grid gap-4 sm:grid-cols-2">
             {p.winning.length > 0 && (
               <div>
-                <MicroLabel>What wins</MicroLabel>
+                <MicroLabel>What works</MicroLabel>
                 <Bullets items={p.winning} />
               </div>
             )}
             {p.pitfalls.length > 0 && (
               <div>
-                <MicroLabel>What loses</MicroLabel>
+                <MicroLabel>What to avoid</MicroLabel>
                 <Bullets items={p.pitfalls} />
               </div>
             )}
@@ -209,7 +204,7 @@ export default function PlaybookPage({ params }: PageProps<"/app/p/[projectId]/p
     <>
       <PageHeader
         title="Playbook"
-        description="What your team has learned from its wins, losses, calls and replies, written as the guide a new rep reads first, and their first weeks planned from it."
+        description="What you have learned from your campaigns and replies, written as one guide: who to sell to, the pitch, and what gets replies."
         actions={
           p && (
             <>
@@ -228,20 +223,19 @@ export default function PlaybookPage({ params }: PageProps<"/app/p/[projectId]/p
           <Card>
             <EmptyState
               icon={writing ? <Loader2 className="size-5 animate-spin" /> : <BookMarked className="size-5" />}
-              title={writing ? "The agent is reading what your team learned…" : latest ? "The last playbook couldn't be written" : "No playbook yet"}
+              title={writing ? "The agent is reading what you learned…" : latest ? "The last playbook couldn't be written" : "No playbook yet"}
               action={!writing && writeButton}
             >
               {writing
                 ? null
                 : (latest?.error ??
                   (enough
-                    ? `The agent reads ${readFrom(data.available)} and writes who to sell to, the pitch, discovery questions, answers to objections, how to beat each competitor, what gets replies, and what wins and loses deals.`
-                    : `It needs at least ${data.min_sources} things to learn from: win and loss reviews, battlecards, campaign insights, coached calls or hot replies. So far there's ${readFrom(data.available)}.`))}
+                    ? `The agent reads ${readFrom(data.available)} and writes who to sell to, the pitch, discovery questions, answers to objections, how to beat each competitor, what gets replies, and what gets replies.`
+                    : `It needs at least ${data.min_sources} things to learn from: campaign insights or hot replies. So far there's ${readFrom(data.available)}.`))}
             </EmptyState>
           </Card>
         ) : (
           <div className="flex flex-col gap-4">
-            <RampsPanel projectId={projectId} />
             <Card className="mx-auto w-full max-w-3xl p-6 sm:p-8">
               <Document p={p} />
               <p className="mt-8 border-t border-border pt-4 text-xs text-pretty text-muted-foreground">

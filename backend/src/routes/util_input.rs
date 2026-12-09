@@ -1,4 +1,11 @@
+use serde::Deserialize;
+
 use crate::error::{AppError, AppResult};
+
+/// Sets a field when it's present. A present null clears it.
+pub fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
 
 /// Lowercased address when it has basic `local@domain.tld` syntax.
 pub fn email(input: &str) -> Option<String> {

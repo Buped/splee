@@ -4,8 +4,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
-  Bell,
-  CalendarCheck,
   Check,
   Clock,
   FileText,
@@ -27,35 +25,26 @@ import { Select, Textarea } from "@/components/ui/form";
 import { Avatar, Badge, Card, EmptyState, Message, Skeleton, Spinner, Tabs } from "@/components/ui/misc";
 import { api, qs } from "@/lib/api";
 import type {
-  Call,
   EmailAttachment,
-  EmailMessage,
   InboxThread,
   Lead,
   LeadDetail,
   LeadStatus,
-  Meeting,
-  OwnerFilter,
   Paginated,
   ProjectSummary,
   SavedReply,
   SegmentWithStats,
-  TextMessage,
   ThreadMessage,
 } from "@/lib/types";
 import { cn, dateTime, fileSize, isPast, timeAgo, zoneName } from "@/lib/utils";
 import { useAgentEvents } from "@/hooks/use-agent-events";
 import { fetcher } from "@/hooks/use-me";
 import { LoadError, MicroLabel, Pager, PER_PAGE, toastError, useDebounced, useLastPageGuard } from "./states";
-import { CallCard } from "./calls";
-import { MeetingCard } from "./meetings";
-import { LeadDeal } from "./deal-dialog";
 import { LeadNotes } from "./lead-modal";
-import { OwnerFilterSelect, OwnerMenu, useOwnerFilter } from "./owner-menu";
 import { ListKeysHint, useListKeys, useShortcut } from "./list-keys";
 import { SearchField } from "./search-field";
 import { ClassificationBadge, EmailStatusBadge, LeadStatusBadge } from "./status";
-import { TimePicker, tomorrowMorning } from "./time-picker";
+import { TimePicker } from "./time-picker";
 
 type Filter = "all" | "hot" | "needs_reply" | "auto_replied" | "other";
 
@@ -68,13 +57,11 @@ export function InboxView({ projectId, initialLead }: { projectId?: string; init
   const [page, setPage] = useState(1);
   const [selectedLead, setSelectedLead] = useState<string | null>(initialLead ?? null);
   const query = useDebounced(q);
-  const [owner, setOwner] = useOwnerFilter("inbox");
 
   const { data: projects } = useSWR<ProjectSummary[]>(projectId ? null : "/projects", fetcher);
   // Archived campaigns too, since their leads can still reply.
   const { data: campaigns } = useSWR<SegmentWithStats[]>(projectId ? `/projects/${projectId}/segments?archived=true` : null, fetcher);
-  const ownerParam = owner === "everyone" ? "" : owner;
-  const params = { project_id: projectId ?? project, segment_id: campaign, filter, q: query, owner: ownerParam, page, per_page: PER_PAGE };
+  const params = { project_id: projectId ?? project, segment_id: campaign, filter, q: query, page, per_page: PER_PAGE };
   const key = `/inbox${qs(params)}`;
   const { data, error, isLoading, mutate } = useSWR<Paginated<InboxThread>>(key, fetcher, { keepPreviousData: true, refreshInterval: 60_000 });
   useLastPageGuard(data?.total, page, setPage);
@@ -86,11 +73,6 @@ export function InboxView({ projectId, initialLead }: { projectId?: string; init
   const listRef = useListKeys(data?.items.map((t) => t.lead.id), selectedId ?? undefined, setSelectedLead, "48rem");
   const pickFilter = (f: Filter) => {
     setFilter(f);
-    setPage(1);
-    setSelectedLead(null);
-  };
-  const pickOwner = (o: OwnerFilter) => {
-    setOwner(o);
     setPage(1);
     setSelectedLead(null);
   };
@@ -135,29 +117,25 @@ export function InboxView({ projectId, initialLead }: { projectId?: string; init
             placeholder="Search name, email or company"
             label="Search replies"
           />
-          {/* Side by side across the org, where the project picker shares the row. Alone, the owner filter takes it. */}
-          <div className="flex gap-2 [&>*]:min-w-0 [&>*]:flex-1">
-            <OwnerFilterSelect value={owner} onChange={pickOwner} />
-            {!projectId && (
-              <Select
-                value={project}
-                onChange={(e) => {
-                  setProject(e.target.value);
-                  setPage(1);
-                  setSelectedLead(null);
-                }}
-                className="h-9"
-                aria-label="Project"
-              >
-                <option value="">All projects</option>
-                {projects?.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name || p.domain}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </div>
+          {!projectId && (
+            <Select
+              value={project}
+              onChange={(e) => {
+                setProject(e.target.value);
+                setPage(1);
+                setSelectedLead(null);
+              }}
+              className="h-9"
+              aria-label="Project"
+            >
+              <option value="">All projects</option>
+              {projects?.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name || p.domain}
+                </option>
+              ))}
+            </Select>
+          )}
           {/* A row of its own, since campaign names run long and a select can't end one with an ellipsis. */}
           {projectId && (
             <Select value={campaign} onChange={(e) => pickCampaign(e.target.value)} className="h-9" aria-label="Campaign">
@@ -185,17 +163,6 @@ export function InboxView({ projectId, initialLead }: { projectId?: string; init
                 action={
                   <Button variant="outline" size="sm" onClick={() => pickFilter("all")}>
                     Show all replies
-                  </Button>
-                }
-              />
-            ) : owner !== "everyone" ? (
-              // Before the campaign's, since "No replies in this campaign" would be wrong while teammates' leads are hidden.
-              <EmptyState
-                icon={<Inbox className="size-5" />}
-                title={owner === "mine" ? "No replies from your leads" : "No replies from unassigned leads"}
-                action={
-                  <Button variant="outline" size="sm" onClick={() => pickOwner("everyone")}>
-                    Show everyone&apos;s
                   </Button>
                 }
               />
@@ -259,8 +226,7 @@ const ANSWERED_FOR_YOU = ["not_interested", "ooo", "unsubscribe", "bounce"];
 const CLOSED: LeadStatus[] = ["meeting_booked", "not_interested", "bounced", "unsubscribed", "do_not_contact"];
 
 function needsReply({ last_message: m, lead, classification }: InboxThread) {
-  const unanswered = m.direction === "inbound" && !m.handled_at && !ANSWERED_FOR_YOU.includes(classification ?? "") && !CLOSED.includes(lead.status);
-  return unanswered || (!!lead.remind_at && isPast(lead.remind_at));
+  return m.direction === "inbound" && !m.handled_at && !ANSWERED_FOR_YOU.includes(classification ?? "") && !CLOSED.includes(lead.status);
 }
 
 /**
@@ -307,7 +273,6 @@ function ThreadRow({ thread: t, selected, showProject, onSelect }: { thread: Inb
         <span className="mt-1.5 flex flex-wrap gap-1">
           {t.classification && <ClassificationBadge value={t.classification} />}
           {t.pending_auto_reply && <Badge tone="amber">Reply draft</Badge>}
-          {t.lead.remind_at && <ReminderBadge at={t.lead.remind_at} />}
         </span>
       </span>
     </button>
@@ -374,7 +339,6 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
   const [sending, setSending] = useState(false);
   const [draftRun, setDraftRun] = useState<string | null>(null);
   const [requesting, setRequesting] = useState(false);
-  const [picking, setPicking] = useState(false);
   const [pickingSend, setPickingSend] = useState(false);
   const refresh = () => mutateAll((k) => typeof k === "string" && (k.startsWith("/inbox") || k.includes("/leads")));
 
@@ -390,27 +354,10 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
 
   const messages = data?.messages ?? [];
   const pendingDraft = messages.find((m) => m.kind === "auto_reply" && m.status === "draft");
-  // Texts Splee sent sit among the emails by time. Drafts and cancelled ones are on the Texts page.
-  const texts = (data?.lead.texts ?? []).filter((t) => !["draft", "cancelled"].includes(t.status));
-  // So are the calls someone made. Open ones are on the Calls page.
-  const calls = (data?.lead.calls ?? []).filter((c) => c.status === "done");
-  // And the sales meetings, with the agent's notes on them.
-  const meetings = data?.lead.meetings ?? [];
-  const conversation: (ThreadMessage | TextMessage | Call | Meeting)[] = [
-    ...messages.filter((m) => m !== pendingDraft && m.status !== "cancelled"),
-    ...texts,
-    ...calls,
-    ...meetings,
-  ].sort(
-    (a, b) => new Date(at(a)).getTime() - new Date(at(b)).getTime(),
-  );
-  // They last wrote by text, so the reply box answers on that channel.
-  const textChannel = messages.findLast((m) => m.direction === "inbound")?.channel;
-  const byText = textChannel === "sms" || textChannel === "whatsapp" ? textChannel : null;
+  const conversation = messages.filter((m) => m !== pendingDraft && m.status !== "cancelled");
   // The lead wrote last and nobody has dealt with it yet.
   const last = conversation.at(-1);
-  const reminderDue = !!data?.lead.remind_at && isPast(data.lead.remind_at);
-  const awaiting = (!!last && "direction" in last && last.direction === "inbound" && !last.handled_at) || reminderDue;
+  const awaiting = !!last && last.direction === "inbound" && !last.handled_at;
 
   const [marking, setMarking] = useState(false);
   const markDone = async () => {
@@ -429,7 +376,7 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
     onDone();
     markDone();
   };
-  // Only while the Done button shows: Done also clears a reminder, which e on a thread that isn't waiting shouldn't.
+  // Only while the Done button shows, so e on a thread that isn't waiting does nothing.
   useShortcut("e", awaiting ? finish : null);
   useShortcut("r", () => replyBox.current?.focus());
   // Opens at the latest message, the one to answer, and follows new ones, like a chat. The first email is at the top.
@@ -456,18 +403,6 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
 
   const { lead } = data;
 
-  // An empty body clears the reminder.
-  const remind = async (when: { days: number } | { at: string } | Record<string, never>) => {
-    try {
-      await api(`/inbox/threads/${leadId}/remind`, { body: when });
-      await refresh();
-      setPicking(false);
-      toast.success(Object.keys(when).length ? "We'll bring this back to Needs reply then" : "Reminder cleared");
-    } catch (e) {
-      toastError(e);
-    }
-  };
-
   const setStatus = async (status: LeadStatus) => {
     try {
       await api(`/inbox/threads/${leadId}/status`, { body: { status } });
@@ -491,7 +426,7 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
     }
   };
   // Bounces aren't replies, so there's nothing to answer.
-  const canDraft = !byText && !pendingDraft && !activeRun && messages.some((m) => m.direction === "inbound" && m.classification !== "bounce");
+  const canDraft = !pendingDraft && !activeRun && messages.some((m) => m.direction === "inbound" && m.classification !== "bounce");
 
   const canSend = !!reply.trim() && !uploads.uploading && !sending;
   /** `at` sends an email reply then instead of right away. */
@@ -499,10 +434,8 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
     if (!canSend) return;
     setSending(true);
     try {
-      const body = byText
-        ? { body: reply.trim() }
-        : { body: reply.trim(), cc_emails: cc, attachment_ids: uploads.files.flatMap((f) => (f.id ? [f.id] : [])), send_at: at };
-      await api(`/inbox/threads/${leadId}/${byText ? "text" : "reply"}`, { body });
+      const body = { body: reply.trim(), cc_emails: cc, attachment_ids: uploads.files.flatMap((f) => (f.id ? [f.id] : [])), send_at: at };
+      await api(`/inbox/threads/${leadId}/reply`, { body });
       // Cleared here too: if you opened another thread while it sent, this pane is gone and its effect won't run.
       sessionStorage.removeItem(draftKey);
       setReply("");
@@ -520,14 +453,12 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
 
   const statusActions: { status: LeadStatus; label: string; icon: React.ReactNode }[] = [
     { status: "hot", label: "Hot", icon: <Flame className="size-3.5" /> },
-    { status: "meeting_booked", label: "Meeting booked", icon: <CalendarCheck className="size-3.5" /> },
     { status: "not_interested", label: "Not interested", icon: <ThumbsDown className="size-3.5" /> },
   ];
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {/* The status buttons drop under the name rather than squeezing it. When they wrap among themselves, each row fills. The
-          basis is the name's 15rem plus the owner menu and bell beside it, so the name keeps its room before they drop. */}
+      {/* The status buttons drop under the name rather than squeezing it. When they wrap among themselves, each row fills. */}
       <div className="flex flex-wrap items-center gap-3 border-b border-border px-5 py-3">
         <div className="flex min-w-0 flex-1 basis-112 items-center gap-3">
           <div className="min-w-0 flex-1">
@@ -537,59 +468,7 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
             <p className="truncate text-xs text-muted-foreground">
               {[lead.title, lead.company_name, lead.email].filter(Boolean).join(" · ")}
             </p>
-            <LeadDeal leadId={lead.id} deal={lead.deal} onChange={refresh} className="mt-1 text-xs" />
-            {lead.remind_at && (
-              <p className="mt-1 flex items-center gap-1 text-xs text-amber-700">
-                <Bell className="size-3" /> {reminderDue ? "Reminder: follow up now" : `Reminder ${dateTime(lead.remind_at)}`}
-              </p>
-            )}
           </div>
-          <OwnerMenu
-            ownerId={lead.owner_id}
-            ownerName={lead.owner_name}
-            onPick={async (owner_id) => {
-              try {
-                await api(`/leads/${lead.id}/owner`, { method: "PUT", body: { owner_id } });
-                mutate();
-                refresh();
-              } catch (e) {
-                toastError(e);
-              }
-            }}
-            // A phone shows just the avatar, so the name beside it keeps its room. The button's label still says who.
-            className="max-w-36 max-sm:[&_[data-owner-name]]:hidden"
-          />
-          {/* A bell button that opens a native menu: the select covers it unseen and resets after each pick. It sits beside the
-              name, not with the status buttons, because one more button there took a row of its own on a phone. */}
-          <label
-            title="Remind me"
-            className={buttonClass(
-              "outline",
-              "sm",
-              cn("relative px-2.5 has-[select:focus-visible]:outline-2 has-[select:focus-visible]:outline-offset-2 has-[select:focus-visible]:outline-brand-600", lead.remind_at && "text-amber-700"),
-            )}
-          >
-            <Bell className="size-3.5" />
-            <select
-              aria-label="Remind me"
-              value=""
-              onChange={(e) => {
-                const v = e.target.value;
-                if (v === "pick") setPicking(true);
-                else remind(v === "clear" ? {} : { days: Number(v) });
-              }}
-              className="absolute inset-0 cursor-pointer opacity-0"
-            >
-              <option value="" disabled>
-                Remind me
-              </option>
-              <option value="1">Tomorrow</option>
-              <option value="3">In 3 days</option>
-              <option value="7">In a week</option>
-              <option value="pick">Pick a date and time…</option>
-              {lead.remind_at && <option value="clear">Clear reminder</option>}
-            </select>
-          </label>
         </div>
         <div className="flex flex-wrap gap-1 [&>*]:grow">
           {statusActions.map((a) => (
@@ -610,16 +489,6 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
           )}
         </div>
       </div>
-      {picking && (
-        <TimePicker
-          title="Remind me"
-          action="Set reminder"
-          initial={lead.remind_at && !isPast(lead.remind_at) ? new Date(lead.remind_at) : tomorrowMorning()}
-          days={365}
-          onPick={(at) => remind({ at })}
-          onClose={() => setPicking(false)}
-        />
-      )}
       {pickingSend && (
         <TimePicker
           title="Send later"
@@ -647,21 +516,9 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
         }}
         className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto bg-muted/40 px-5 py-5 focus-visible:-outline-offset-2"
       >
-        {conversation.map((m) =>
-          "direction" in m ? (
-            <Bubble key={m.id} message={m} onChange={refresh} />
-          ) : "outcome" in m ? (
-            <li key={m.id} className="w-[min(80%,36rem)] self-end">
-              <CallCard call={m} />
-            </li>
-          ) : "attendees" in m ? (
-            <li key={m.id} className="w-[min(80%,36rem)] self-end">
-              <MeetingCard meeting={m} onChange={refresh} />
-            </li>
-          ) : (
-            <TextBubble key={m.id} text={m} />
-          ),
-        )}
+        {conversation.map((m) => (
+          <Bubble key={m.id} message={m} onChange={refresh} />
+        ))}
         {pendingDraft && <PendingReply key={pendingDraft.id} draft={pendingDraft} onDone={refresh} />}
         {activeRun && (
           <li className="flex items-center gap-2 self-end rounded-2xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
@@ -670,17 +527,15 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
         )}
       </ol>
 
-      {!byText && (
-        <div className="flex flex-col gap-2 border-t border-border px-3 pt-2.5">
-          <CcField value={cc} onChange={setCc} />
-          {uploads.files.length > 0 && <UploadList uploads={uploads} />}
-        </div>
-      )}
+      <div className="flex flex-col gap-2 border-t border-border px-3 pt-2.5">
+        <CcField value={cc} onChange={setCc} />
+        {uploads.files.length > 0 && <UploadList uploads={uploads} />}
+      </div>
       {/* The buttons drop their labels when the row is narrow, not just on phones: on a tablet or small laptop the thread
           sits beside the list, and the labels squeezed the reply box to a third of the row. On a small phone even the icons
           left it 100px wide, and with Send later too a 390px phone left it 130px, so up to 24rem the box takes the whole row and the
           buttons go under it. */}
-      <div className={cn("@container flex flex-wrap items-end justify-end gap-2 p-3", byText ? "border-t border-border" : "pt-2")}>
+      <div className="@container flex flex-wrap items-end justify-end gap-2 p-3 pt-2">
         {/* Grows with the reply from two lines up to eight whole lines, then scrolls. 1.125rem is the padding plus border. */}
         <Textarea
           ref={replyBox}
@@ -693,7 +548,7 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
             // Out of the box, so j, k and e work again without reaching for the mouse.
             if (e.key === "Escape") e.currentTarget.blur();
           }}
-          placeholder={`${byText === "whatsapp" ? "Reply on WhatsApp to" : byText ? "Text" : "Reply to"} ${lead.first_name || lead.full_name || "lead"}…`}
+          placeholder={`Reply to ${lead.first_name || lead.full_name || "lead"}…`}
           className="max-h-[calc(8lh+1.125rem)] min-h-[calc(2lh+1.125rem)] resize-none field-sizing-content @sm:flex-1"
         />
         <SavedReplyMenu
@@ -703,13 +558,13 @@ function ThreadPane({ leadId, onDone }: { leadId: string; onDone: () => void }) 
             replyBox.current?.focus();
           }}
         />
-        {!byText && <AttachButton onPick={uploads.add} disabled={uploads.files.length >= MAX_FILES} />}
+        <AttachButton onPick={uploads.add} disabled={uploads.files.length >= MAX_FILES} />
         {canDraft && !reply.trim() && (
           <Button variant="outline" onClick={draftReply} loading={requesting} aria-label="Draft reply" title="Have the agent write a reply for you to check and send">
             <Sparkles className="size-4" /> <span className="@max-lg:hidden">Draft reply</span>
           </Button>
         )}
-        {!byText && <SendLaterMenu offer={data.send_later} disabled={!canSend} onPick={(at) => (at ? send(at) : setPickingSend(true))} />}
+        <SendLaterMenu offer={data.send_later} disabled={!canSend} onPick={(at) => (at ? send(at) : setPickingSend(true))} />
         <Button onClick={() => send()} loading={sending} disabled={!canSend} aria-label="Send reply">
           <Send className="size-4" /> <span className="@max-lg:hidden">Send</span>
         </Button>
@@ -723,7 +578,7 @@ function fillReply(body: string, lead: Lead) {
   return body.replaceAll("{first_name}", lead.first_name || "there").replaceAll("{company}", lead.company_name || "your company");
 }
 
-/** A button that opens a native menu of saved replies, like the reminder bell. */
+/** A button that opens a native menu of saved replies. */
 function SavedReplyMenu({ lead, onPick }: { lead: Lead; onPick: (text: string) => void }) {
   const router = useRouter();
   const manage = `/app/p/${lead.project_id}/saved-replies`;
@@ -811,42 +666,6 @@ function SendLaterMenu({ offer, disabled, onPick }: { offer: SendLaterOffer; dis
   );
 }
 
-function ReminderBadge({ at }: { at: string }) {
-  return isPast(at) ? (
-    <Badge tone="amber">
-      <Bell className="size-3" /> Follow up
-    </Badge>
-  ) : (
-    <Badge>
-      <Bell className="size-3" /> {dateTime(at)}
-    </Badge>
-  );
-}
-
-/** When a message, text, call or meeting happened, for ordering the thread. */
-function at(m: EmailMessage | TextMessage | Call | Meeting) {
-  if ("outcome" in m) return m.called_at ?? m.closed_at ?? m.created_at;
-  if ("attendees" in m) return m.started_at;
-  return m.sent_at ?? ("scheduled_for" in m ? m.scheduled_for : m.due_at) ?? m.created_at;
-}
-
-const CHANNEL = { sms: "Text", whatsapp: "WhatsApp" } as const;
-
-function TextBubble({ text: t }: { text: TextMessage }) {
-  const failed = t.status === "failed";
-  return (
-    <li className="flex max-w-[min(80%,36rem)] flex-col items-end gap-1 self-end">
-      <div className={cn("max-w-full rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap", failed ? "bg-red-50" : "bg-sky-100/70")}>
-        <Message text={t.body} />
-      </div>
-      <span className="flex flex-wrap items-center justify-end gap-1.5 px-1 text-[11px] text-muted-foreground">
-        {t.kind === "missed_call" ? "Missed-call text" : CHANNEL[t.channel]} ·{failed ? <span className="text-red-700">{t.error || "Failed"}</span> : t.status === "approved" || t.status === "sending" ? " Sending ·" : ""}{" "}
-        {dateTime(at(t))}
-      </span>
-    </li>
-  );
-}
-
 function Bubble({ message: m, onChange }: { message: ThreadMessage; onChange: () => Promise<unknown> }) {
   const inbound = m.direction === "inbound";
   // A reply sent later, still waiting. One sent right away is scheduled for now and goes within the minute.
@@ -875,7 +694,6 @@ function Bubble({ message: m, onChange }: { message: ThreadMessage; onChange: ()
       {m.cc_emails.length > 0 && <CcLine emails={m.cc_emails} className={cn("px-1", !inbound && "text-right")} />}
       <span className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
         {inbound && m.classification && <ClassificationBadge value={m.classification} />}
-        {m.channel !== "email" && `${CHANNEL[m.channel]} · `}
         {!inbound && m.kind === "auto_reply" && "Auto-reply · "}
         {!inbound && m.status !== "sent" && <EmailStatusBadge status={m.status} />}
         {dateTime(m.sent_at ?? m.scheduled_for ?? m.created_at)}

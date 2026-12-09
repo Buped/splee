@@ -102,8 +102,9 @@ pub struct Added {
     pub skipped: u64,
 }
 
-/// For the public API: adds to the org's list called `name`, making it when there's none, so a CRM can sync in batches.
+/// Adds to the org's list called `name`, making it when there's none, so a CRM can sync in batches.
 /// `scope` left out keeps an existing list's projects and covers all of them for a new one.
+#[cfg(test)]
 pub async fn add_by_name<'a>(
     db: &PgPool,
     org_id: Uuid,
@@ -257,33 +258,24 @@ async fn hidden_here(State(state): State<AppState>, auth: Auth, Path(id): Path<U
 
 #[cfg(test)]
 mod tests {
-    use axum::Router;
     use axum::extract::{Json, State};
-    use futures::TryStreamExt;
-    use serde_json::{Value, json};
     use sqlx::PgPool;
     use uuid::Uuid;
 
     use super::UploadBody;
     use crate::auth::Auth;
-    use crate::crypto::sha256_hex;
-    use crate::directory;
+    use crate::directory::{self, Search};
     use crate::models::Lead;
-    use crate::routes::directory::SearchQuery;
-    use crate::routes::util_pagination::PageQuery;
-
-    const KEY_A: &str = "splee_dedup_key_a";
-    const KEY_B: &str = "splee_dedup_key_b";
 
     struct Org {
         id: Uuid,
         projects: [Uuid; 2],
     }
 
-    /// Acme with KEY_A and Other with KEY_B, two projects each, and three dental clinics in Leeds, the most reliable first.
+    /// Acme and Other with two projects each, and three dental clinics in Leeds, the most reliable first.
     async fn seed(db: &PgPool) -> (Org, Org) {
         let mut orgs = vec![];
-        for (name, key) in [("Acme", KEY_A), ("Other", KEY_B)] {
+        for name in ["Acme", "Other"] {
             let id: Uuid = sqlx::query_scalar("insert into organizations (name) values ($1) returning id").bind(name).fetch_one(db).await.unwrap();
             let mut projects = [Uuid::nil(); 2];
             for (i, p) in projects.iter_mut().enumerate() {
@@ -294,12 +286,6 @@ mod tests {
                     .await
                     .unwrap();
             }
-            sqlx::query("insert into api_keys (org_id, name, prefix, key_hash) values ($1, 'CRM', 'splee_dedup_', $2)")
-                .bind(id)
-                .bind(sha256_hex(key))
-                .execute(db)
-                .await
-                .unwrap();
             orgs.push(Org { id, projects });
         }
         for (domain, confidence) in [("smile.co.uk", 0.9), ("grin.co.uk", 0.8), ("cafe.co.uk", 0.7)] {
@@ -317,20 +303,18 @@ mod tests {
         (orgs.pop().unwrap(), b)
     }
 
-    fn dentists(project_id: Option<Uuid>) -> SearchQuery {
-        SearchQuery { category: Some("dental_clinic".into()), project_id, ..SearchQuery::default() }
+    /// The dental clinics, hiding what `org`'s lists cover for `project` unless `include_hidden`.
+    fn dentists(org: Uuid, project: Option<Uuid>, include_hidden: bool) -> Search {
+        let mut search = Search::new(None, None, None, Some("dental_clinic"), false, false).unwrap();
+        if !include_hidden {
+            (search.hide_org, search.hide_project) = (Some(org), project);
+        }
+        search
     }
 
-    /// The domains the page, the count, the download and its count find, which must agree.
-    async fn found(db: &PgPool, org: Uuid, q: &SearchQuery) -> Vec<String> {
-        let page = crate::routes::directory::page_of(db, org, q, &PageQuery { page: None, per_page: None }).await.unwrap();
-        let json = serde_json::to_value(&page).unwrap();
-        let listed: Vec<String> = json["items"].as_array().unwrap().iter().map(|c| c["domain"].as_str().unwrap().to_string()).collect();
-        assert_eq!(json["total"], json!(listed.len()), "the count leaves out what the page does");
-        let exported: Vec<String> = directory::export(db.clone(), q.search(Some(org)).unwrap(), 100, 0).map_ok(|e| e.domain).try_collect().await.unwrap();
-        assert_eq!(exported, listed, "the download leaves out what the page does");
-        assert_eq!(directory::count_from(db, &q.search(Some(org)).unwrap(), 0, 100).await.unwrap(), listed.len() as i64);
-        listed
+    /// The domains the search finds.
+    async fn found(db: &PgPool, search: Search) -> Vec<String> {
+        directory::search(db, &search, 100, 0).await.unwrap().into_iter().map(|l| l.domain).collect()
     }
 
     // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
@@ -345,47 +329,19 @@ mod tests {
         // Another org's list covers all its projects. It never applies to Acme.
         super::add_by_name(&db, b.id, "Theirs", None, ["cafe.co.uk"]).await.unwrap();
 
-        assert_eq!(found(&db, a.id, &dentists(Some(first))).await, ["cafe.co.uk"]);
-        assert_eq!(found(&db, a.id, &dentists(Some(second))).await, ["smile.co.uk", "cafe.co.uk"], "the CRM list covers the first project only");
-        assert_eq!(found(&db, a.id, &dentists(None)).await, ["smile.co.uk", "cafe.co.uk"], "without a project, only lists for every project");
-        let every = SearchQuery { include_hidden: true, ..dentists(Some(first)) };
-        assert_eq!(found(&db, a.id, &every).await, ["smile.co.uk", "grin.co.uk", "cafe.co.uk"]);
-        assert_eq!(found(&db, b.id, &dentists(Some(b.projects[0]))).await, ["smile.co.uk", "grin.co.uk"]);
+        assert_eq!(found(&db, dentists(a.id, Some(first), false)).await, ["cafe.co.uk"]);
+        assert_eq!(found(&db, dentists(a.id, Some(second), false)).await, ["smile.co.uk", "cafe.co.uk"], "the CRM list covers the first project only");
+        assert_eq!(found(&db, dentists(a.id, None, false)).await, ["smile.co.uk", "cafe.co.uk"], "without a project, only lists for every project");
+        assert_eq!(found(&db, dentists(a.id, Some(first), true)).await, ["smile.co.uk", "grin.co.uk", "cafe.co.uk"]);
+        assert_eq!(found(&db, dentists(b.id, Some(b.projects[0]), false)).await, ["smile.co.uk", "grin.co.uk"]);
         assert_eq!((super::hidden_in(&db, a.id, first).await.unwrap(), super::hidden_in(&db, a.id, second).await.unwrap()), (2, 1));
 
-        // A saved search records only what the search shows, and a deleted list's companies are new matches on the next check.
-        let saved: crate::models::SavedSearch = sqlx::query_as(
-            "insert into saved_searches (project_id, name, q, country, city, category, has_email, has_phone, tech)
-             values ($1, 'Dentists', '', '', '', 'dental_clinic', false, false, '') returning *",
-        )
-        .bind(first)
-        .fetch_one(&db)
-        .await
-        .unwrap();
-        assert_eq!(crate::saved_searches::check(&db, &saved).await.unwrap(), None);
-        let matched = || {
-            sqlx::query_scalar::<_, String>("select domain from saved_search_matches where search_id = $1 order by domain").bind(saved.id).fetch_all(&db)
-        };
-        assert_eq!(matched().await.unwrap(), ["cafe.co.uk"]);
+        // A deleted list's companies are found again.
         assert!(matches!(super::delete(&db, b.id, crm.list.id).await, Err(crate::error::AppError::NotFound)), "another org can't delete it");
         super::delete(&db, a.id, crm.list.id).await.unwrap();
-        assert_eq!(found(&db, a.id, &dentists(Some(first))).await, ["smile.co.uk", "cafe.co.uk"]);
-        let saved: crate::models::SavedSearch = sqlx::query_as("select * from saved_searches where id = $1").bind(saved.id).fetch_one(&db).await.unwrap();
-        let check = crate::saved_searches::check(&db, &saved).await.unwrap().unwrap();
-        assert_eq!(check.new, 1);
-        assert_eq!(matched().await.unwrap(), ["cafe.co.uk", "smile.co.uk"]);
-        let (pool, search, since) = (&db, &saved, check.at);
-        let new = move || async move {
-            let page = PageQuery { page: None, per_page: None };
-            let m = crate::routes::saved_searches::matches_of(pool, search, Some(since), &page).await.unwrap();
-            serde_json::to_value(&m).unwrap()["total"].clone()
-        };
-        assert_eq!(new().await, json!(1));
-        // Listed again after it was found, it drops out of the search's new matches too.
-        super::add_by_name(&db, a.id, "CRM accounts", None, ["smile.co.uk"]).await.unwrap();
-        assert_eq!(new().await, json!(0));
+        assert_eq!(found(&db, dentists(a.id, Some(first), false)).await, ["smile.co.uk", "cafe.co.uk"]);
 
-        // Sending and adding to a campaign never look at the lists.
+        // Sending never looks at the lists.
         let lead: Lead = sqlx::query_as(
             "insert into leads (project_id, email, company_domain, status) values ($1, 'ana@grin.co.uk', 'grin.co.uk', 'queued') returning *",
         )
@@ -394,10 +350,6 @@ mod tests {
             .await
             .unwrap();
         assert!(!crate::mail::sender::suppressed(&db, a.id, &lead, "ana@grin.co.uk").await.unwrap());
-        let segment: Uuid =
-            sqlx::query_scalar("insert into segments (project_id, name) values ($1, 'Dentists') returning id").bind(first).fetch_one(&db).await.unwrap();
-        let added = crate::routes::directory::add_domains(&db, a.id, first, segment, &["grin.co.uk".to_string()]).await.unwrap();
-        assert_eq!(added.added, 1);
     }
 
     // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
@@ -407,8 +359,8 @@ mod tests {
         let (a, b) = seed(&db).await;
         let user: Uuid =
             sqlx::query_scalar("insert into users (email, password_hash) values ('jo@acme.example', 'x') returning id").fetch_one(&db).await.unwrap();
-        let state = crate::autopilot::tests::state(db.clone());
-        let auth = |org_id| Auth { user_id: user, org_id, role: "owner".into(), token_hash: String::new() };
+        let state = crate::state::tests::state(db.clone());
+        let auth = |org_id| Auth { user_id: user, org_id };
         let upload = |org_id: Uuid, name: &str, csv: Option<&str>, domains: &[&str]| {
             let body = UploadBody {
                 name: name.into(),
@@ -432,83 +384,5 @@ mod tests {
         assert!(upload(a.id, "Emails", Some("Email\njo@acme.example\n"), &[]).await.is_err(), "a file with no domains");
         assert!(upload(a.id, "Nothing", None, &[" "]).await.is_err());
         assert_eq!(super::all(&db, b.id).await.unwrap().len(), 0);
-    }
-
-    // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn the_api_manages_lists_for_its_own_org_only(db: PgPool) {
-        let (a, b) = seed(&db).await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/api", listener.local_addr().unwrap());
-        let state = crate::autopilot::tests::state(db.clone());
-        let app = Router::new().nest("/api", super::super::api_v1::router(&state)).with_state(state);
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let client = reqwest::Client::new();
-        let call = |method: reqwest::Method, key: &str, path: &str, body: Option<Value>| {
-            let mut req = client.request(method, format!("{base}{path}")).bearer_auth(key);
-            if let Some(body) = body {
-                req = req.json(&body);
-            }
-            async move {
-                let res = req.send().await.unwrap();
-                (res.status().as_u16(), res.json::<Value>().await.unwrap_or(Value::Null))
-            }
-        };
-        let post = |body: Value| call(reqwest::Method::POST, KEY_A, "/v1/dedup/companies", Some(body));
-
-        assert_eq!(post(json!({"name": "CRM", "domains": ["smile.co.uk"], "project_ids": []})).await.0, 422);
-        assert_eq!(post(json!({"name": "CRM", "domains": ["smile.co.uk"], "project_ids": [b.projects[0]]})).await.0, 422);
-        let body = json!({"name": "CRM", "domains": ["https://www.SMILE.co.uk/", "smile.co.uk", "not a domain"], "project_ids": [a.projects[0]]});
-        let (status, made) = post(body).await;
-        assert_eq!((status, made["added"].clone(), made["skipped"].clone()), (200, json!(1), json!(2)), "{made}");
-        assert_eq!((made["list"]["size"].clone(), made["list"]["project_ids"].clone()), (json!(1), json!([a.projects[0]])));
-        let id = made["list"]["id"].as_str().unwrap().to_string();
-        // The same name adds to that list and keeps its projects, so a CRM can sync in batches.
-        let (_, more) = post(json!({"name": "crm", "domains": ["grin.co.uk"]})).await;
-        assert_eq!((more["list"]["id"].as_str(), more["list"]["size"].clone()), (Some(id.as_str()), json!(2)));
-        assert_eq!(more["list"]["project_ids"], json!([a.projects[0]]));
-
-        let search = format!("/v1/companies?category=dental_clinic&project_id={}", a.projects[0]);
-        let (_, page) = call(reqwest::Method::GET, KEY_A, &search, None).await;
-        assert_eq!((page["total"].clone(), page["items"][0]["domain"].clone()), (json!(1), json!("cafe.co.uk")), "{page}");
-        let (_, page) = call(reqwest::Method::GET, KEY_A, &format!("{search}&include_hidden=true"), None).await;
-        assert_eq!(page["total"], json!(3));
-
-        // A CRM's accounts come back in their order, cleaned up and counted once, minus what the project's lists hide.
-        fn found(page: &Value) -> Vec<&str> {
-            page["items"].as_array().unwrap().iter().map(|c| c["domain"].as_str().unwrap()).collect()
-        }
-        let lookup = |key: &str, body: Value| call(reqwest::Method::POST, key, "/v1/companies/by-domains", Some(body));
-        let domains = json!(["https://www.Grin.co.uk/team", "cafe.co.uk", "nowhere.example", "CAFE.co.uk", "smile.co.uk"]);
-        let (status, page) = lookup(KEY_A, json!({"domains": domains, "project_id": a.projects[0]})).await;
-        assert_eq!((status, found(&page)), (200, vec!["cafe.co.uk"]), "{page}");
-        assert_eq!(page["not_found"], json!(["grin.co.uk", "nowhere.example", "smile.co.uk"]));
-        let (_, page) = lookup(KEY_A, json!({"domains": domains, "project_id": a.projects[0], "include_hidden": true})).await;
-        assert_eq!((found(&page), page["not_found"].clone()), (vec!["grin.co.uk", "cafe.co.uk", "smile.co.uk"], json!(["nowhere.example"])));
-        assert_eq!(found(&lookup(KEY_B, json!({"domains": domains})).await.1).len(), 3, "A's lists hide nothing from B");
-        let (status, error) = lookup(KEY_A, json!({"domains": ["cafe.co.uk", "not a domain"]})).await;
-        assert_eq!((status, error["error"].clone()), (400, json!("\"not a domain\" isn't a domain")));
-        assert_eq!(lookup(KEY_A, json!({"domains": []})).await.0, 400);
-        let too_many: Vec<String> = (0..1001).map(|i| format!("d{i}.example")).collect();
-        assert_eq!(lookup(KEY_A, json!({ "domains": too_many })).await.0, 400);
-
-        assert_eq!(call(reqwest::Method::GET, KEY_A, "/v1/dedup/companies", None).await.1.as_array().map(Vec::len), Some(1));
-        assert_eq!(call(reqwest::Method::GET, KEY_B, "/v1/dedup/companies", None).await, (200, json!([])));
-        let one = format!("/v1/dedup/companies/{id}");
-        let (status, shown) = call(reqwest::Method::GET, KEY_A, &format!("{one}?limit=1&offset=1"), None).await;
-        assert_eq!((status, shown["name"].clone(), shown["size"].clone()), (200, json!("CRM"), json!(2)));
-        assert_eq!(shown["domains"], json!(["smile.co.uk"]));
-        assert_eq!(call(reqwest::Method::GET, KEY_B, &one, None).await.0, 404);
-        assert_eq!(call(reqwest::Method::PATCH, KEY_A, &one, Some(json!({}))).await.0, 422, "project_ids is required");
-        assert_eq!(call(reqwest::Method::PATCH, KEY_B, &one, Some(json!({"project_ids": null}))).await.0, 404);
-        let (status, all) = call(reqwest::Method::PATCH, KEY_A, &one, Some(json!({"project_ids": null}))).await;
-        assert_eq!((status, all["project_ids"].clone()), (200, Value::Null));
-        let (_, page) = call(reqwest::Method::GET, KEY_A, "/v1/companies?category=dental_clinic", None).await;
-        assert_eq!(page["total"], json!(1), "a list for every project applies without project_id");
-        assert_eq!(call(reqwest::Method::DELETE, KEY_B, &one, None).await.0, 404);
-        assert_eq!(call(reqwest::Method::DELETE, KEY_A, &one, None).await, (200, json!({"ok": true})));
-        assert_eq!(call(reqwest::Method::GET, KEY_A, &search, None).await.1["total"], json!(3));
-        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from dedup_list_entries").fetch_one(&db).await.unwrap(), 0);
     }
 }

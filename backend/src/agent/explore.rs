@@ -101,7 +101,10 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<Outcome> {
         tx.commit().await?;
     }
 
-    for step in from..=6 {
+    // EXPLORE_LAST_STEP: stop the pipeline early. 3 keeps research, competitors and campaigns and skips the web-search
+    // prospecting and writing (steps 4-6), which use most of the Claude limit when leads are imported instead.
+    let last = std::env::var("EXPLORE_LAST_STEP").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(6).clamp(1, 6);
+    for step in from..=last {
         let title = STEP_TITLES[step as usize - 1];
         ctx.begin_step(step, title).await?;
         let result = match step {
@@ -547,7 +550,7 @@ mod tests {
             .fetch_one(&db)
             .await
             .unwrap();
-        let ctx = Ctx { state: crate::autopilot::tests::state(db.clone()), run, step: AtomicI32::new(0) };
+        let ctx = Ctx { state: crate::state::tests::state(db.clone()), run, step: AtomicI32::new(0) };
         super::super::fake::answer_with(ctx.run.id, |_| {
             json!({"competitors": [
                 { "domain": "gong.example", "name": "Gong", "note": "New note" },

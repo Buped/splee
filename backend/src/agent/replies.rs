@@ -10,7 +10,7 @@ use super::explore::load_project;
 use super::sdk::Call;
 use super::write::WriterSettings;
 use super::{Ctx, Outcome, kind};
-use crate::{hooks, mail};
+use crate::mail;
 use crate::models::{EmailMessage, Lead, Project};
 use crate::state::AppState;
 
@@ -150,11 +150,6 @@ async fn apply_verdict(ctx: &Ctx, t: &Thread, verdict: &Verdict) -> anyhow::Resu
                 .bind(back)
                 .execute(db)
                 .await?;
-            sqlx::query("update text_messages set due_at = greatest(due_at, $2) where lead_id = $1 and status in ('draft', 'approved')")
-                .bind(lead_id)
-                .bind(back)
-                .execute(db)
-                .await?;
             return Ok(());
         }
         "unsubscribe" => {
@@ -187,28 +182,12 @@ async fn apply_verdict(ctx: &Ctx, t: &Thread, verdict: &Verdict) -> anyhow::Resu
         .execute(db)
         .await?;
     sqlx::query(mail::STOP_LINKEDIN).bind(lead_id).execute(db).await?;
-    sqlx::query(crate::twilio::STOP_TEXTS).bind(lead_id).bind("They replied").execute(db).await?;
-    sqlx::query(crate::calls::STOP_SEQUENCE_CALLS).bind(lead_id).bind("They replied").execute(db).await?;
     let mut tx = db.begin().await?;
     mail::stop_colleagues(&mut tx, &t.lead).await?;
     tx.commit().await?;
 
-    let reply = |classification: &str| {
-        json!({
-            "id": t.inbound.id, "subject": t.inbound.subject, "body": t.inbound.body,
-            "classification": classification, "reason": verdict.reason,
-        })
-    };
-    hooks::send_lead_event(&ctx.state, t.project.id, "lead_replied", &t.lead, Some(("reply", reply(&verdict.classification)))).await;
     if verdict.classification == "hot" {
-        // Before the alerts, so the CRM note says the deal is open.
-        crate::deals::hot_reply(&ctx.state, &t.lead).await;
-        hooks::send_lead_event(&ctx.state, t.project.id, "hot_lead", &t.lead, Some(("reply", reply("hot")))).await;
         notify_hot(&ctx.state, t, &verdict.reason).await;
-    }
-    if verdict.classification == "question" {
-        let push = crate::push::reply(&ctx.state.cfg.public_url, &t.lead, &t.project.name, &t.inbound.body, false);
-        crate::push::spawn_lead_alert(&ctx.state, &t.lead, crate::push::Pref::HotLeads, push);
     }
     if matches!(verdict.classification.as_str(), "hot" | "question") {
         let mode: Option<String> = sqlx::query_scalar("select auto_reply_mode from project_settings where project_id = $1")
@@ -219,27 +198,14 @@ async fn apply_verdict(ctx: &Ctx, t: &Thread, verdict: &Verdict) -> anyhow::Resu
         if mode.as_deref().is_some_and(|m| m != "off") && t.inbound.channel == "email" {
             super::enqueue(db, kind::DRAFT_REPLY, Some(t.project.id), t.project.org_id, json!({"message_id": t.inbound.id})).await?;
         }
-        // In approve mode the Slack message waits for the draft, so it can offer to send it. draft_run posts it then.
-        if verdict.classification == "hot" && mode.as_deref() != Some("approve") {
-            crate::slack::post_hot_reply(&ctx.state, lead_id).await;
-        }
     }
     Ok(())
 }
 
-/// Chat, push, CRM and email alerts for a hot lead. The webhook gets it as a lead event. Failures are logged, they never fail the run.
+/// Emails the people who work the lead when it turns hot. Failures are logged, they never fail the run.
 async fn notify_hot(state: &AppState, t: &Thread, reason: &str) {
-    let link = hooks::lead_url(&state.cfg.public_url, t.project.id, t.lead.id);
+    let link = format!("{}/app/p/{}/inbox?lead={}", state.cfg.public_url, t.project.id, t.lead.id);
     let who = format!("{} ({})", t.lead.full_name, t.lead.company_name);
-    let snippet: String = t.inbound.body.trim().chars().take(300).collect();
-    let summary = format!("{who} replied to {}", t.project.name);
-    let alert = hooks::ChatAlert { label: "Hot lead", summary: &summary, quote: Some(&snippet), link: &link, link_text: "Open the inbox" };
-    hooks::post_chat(&state.db, t.project.id, &alert).await;
-    let push = crate::push::reply(&state.cfg.public_url, &t.lead, &t.project.name, &t.inbound.body, true);
-    crate::push::spawn_lead_alert(state, &t.lead, crate::push::Pref::HotLeads, push);
-    let note = format!("Hot lead in Splee. They replied:\n\n{}\n\nWhy it's hot: {reason}\n{link}", t.inbound.body.trim());
-    crate::crm::sync(state, t.project.id, &t.lead, &note).await;
-
     let Some(org_id) = t.project.org_id else { return };
     let recipients = crate::ownership::hot_lead_recipients(&state.db, org_id, t.lead.owner_id).await.unwrap_or_default();
     let body = format!("{who} replied to your outreach for {}:\n\n{}\n\nWhy it's hot: {reason}\n\n{link}", t.project.name, t.inbound.body.trim());
@@ -357,9 +323,6 @@ pub async fn draft_run(ctx: &Ctx) -> anyhow::Result<Outcome> {
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    if !auto && !manual && t.inbound.classification.as_deref() == Some("hot") {
-        crate::slack::post_hot_reply(&ctx.state, t.lead.id).await;
-    }
     Ok(Outcome::new(if auto { "Reply sent to the outbox" } else { "Reply drafted for approval" }))
 }
 
@@ -385,7 +348,7 @@ mod tests {
             .await
             .unwrap();
         fake::answer_with(run.id, move |_| answer.clone());
-        Ctx { state: crate::autopilot::tests::state(db.clone()), run, step: AtomicI32::new(0) }
+        Ctx { state: crate::state::tests::state(db.clone()), run, step: AtomicI32::new(0) }
     }
 
     async fn reply(db: &PgPool, project: Uuid, lead: Uuid, body: &str) -> Uuid {

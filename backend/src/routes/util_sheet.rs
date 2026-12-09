@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use reqwest::Url;
 
 use crate::error::{AppError, AppResult};
 
@@ -32,9 +33,25 @@ pub async fn fetch(link: &str) -> AppResult<(String, Vec<u8>)> {
     Ok((name, bytes))
 }
 
-/// https://docs.google.com/spreadsheets/d/{id}/edit#gid={tab} becomes its CSV export, keeping the tab that was open.
+/// https://docs.google.com/spreadsheets/d/{id}/edit#gid={tab} becomes its CSV export, keeping the tab that was open. Only the id
+/// and the tab are kept, so a request never goes anywhere but Google.
 fn export_url(link: &str) -> Option<String> {
-    let crate::sheets::Link { id, gid } = crate::sheets::link(link)?;
+    let url = Url::parse(link.trim()).ok()?;
+    if url.host_str() != Some("docs.google.com") {
+        return None;
+    }
+    let mut path = url.path_segments()?;
+    let (Some("spreadsheets"), Some("d"), Some(id)) = (path.next(), path.next(), path.next()) else { return None };
+    // A "Publish to web" link (/d/e/…) has another id that the export doesn't take.
+    if id == "e" || id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    let gid: Option<i64> = [url.fragment(), url.query()]
+        .into_iter()
+        .flatten()
+        .flat_map(|part| part.split('&'))
+        .find_map(|pair| pair.strip_prefix("gid="))
+        .and_then(|g| g.parse().ok());
     Some(format!("https://docs.google.com/spreadsheets/d/{id}/export?format=csv{}", gid.map(|gid| format!("&gid={gid}")).unwrap_or_default()))
 }
 

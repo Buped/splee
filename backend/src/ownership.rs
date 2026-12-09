@@ -7,7 +7,6 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -23,9 +22,6 @@ pub struct Territory {
     /// ISO 3166-1 alpha-2 codes, upper case.
     pub countries: Vec<String>,
 }
-/// The pages with an Everyone, Mine or Unassigned filter, each remembered per member in memberships.owner_filters.
-pub const VIEWS: &[&str] = &["inbox", "leads", "pipeline"];
-pub const VIEW_FILTERS: &[&str] = &["everyone", "mine", "unassigned"];
 
 /// Gives an unowned lead an owner by its project's rule the first time the lead replies, books or is captured, and returns
 /// who it got. Errors are logged here, because a reply,
@@ -229,25 +225,6 @@ pub async fn assign(db: &PgPool, org_id: Uuid, lead_ids: &[Uuid], owner: Option<
     Ok(changed)
 }
 
-/// An owner given by id or by a member's email, which reads better from the API and MCP. Null and "" clear it.
-pub async fn resolve_owner(db: &PgPool, org_id: Uuid, raw: &Value) -> AppResult<Option<Uuid>> {
-    let raw = match raw {
-        Value::Null => return Ok(None),
-        Value::String(s) if s.trim().is_empty() => return Ok(None),
-        Value::String(s) => s.trim(),
-        _ => return Err(AppError::BadRequest("Give the owner as a user id or a team member's email, or null for nobody".into())),
-    };
-    if let Ok(id) = raw.parse::<Uuid>() {
-        return Ok(Some(id));
-    }
-    let id: Option<Uuid> = sqlx::query_scalar("select m.user_id from memberships m join users u on u.id = m.user_id where m.org_id = $1 and u.email = $2::citext")
-        .bind(org_id)
-        .bind(raw)
-        .fetch_optional(db)
-        .await?;
-    id.map(Some).ok_or_else(|| AppError::BadRequest(format!("Nobody on your team has the email {raw}")))
-}
-
 /// Which leads a list keeps by owner.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OwnerFilter {
@@ -317,16 +294,11 @@ pub async fn hot_lead_recipients(db: &PgPool, org_id: Uuid, owner: Option<Uuid>)
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use axum::Router;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use sqlx::PgPool;
     use uuid::Uuid;
 
     use super::*;
-    use crate::config::Config;
-    use crate::state::AppState;
 
     #[test]
     fn turns_go_round_in_order_and_skip_whoever_is_away() {
@@ -374,7 +346,6 @@ mod tests {
             .await
             .unwrap();
         sqlx::query("insert into memberships (org_id, user_id, role) values ($1, $2, $3)").bind(org).bind(id).bind(role).execute(db).await.unwrap();
-        crate::auth::sign_in(db, id, org, &format!("session-{name}")).await;
         id
     }
 
@@ -614,9 +585,6 @@ mod tests {
         assert_eq!((t.owner(ours).await, t.owner(theirs).await), (Some(ben), None));
         assert_eq!(assign(&t.db, t.acme, &[ours], Some(ben)).await.unwrap(), 0, "already his");
         assert_eq!(assign(&t.db, t.acme, &[ours], None).await.unwrap(), 1);
-        assert_eq!(resolve_owner(&t.db, t.acme, &json!("BEN@acme.test")).await.unwrap(), Some(ben));
-        assert!(resolve_owner(&t.db, t.acme, &json!("eve@beta.test")).await.is_err(), "not on Acme's team");
-        assert_eq!(resolve_owner(&t.db, t.acme, &Value::Null).await.unwrap(), None);
     }
 
     #[sqlx::test]
@@ -632,194 +600,5 @@ mod tests {
         assert_eq!(hot_lead_recipients(&t.db, t.acme, None).await.unwrap(), ["ana@acme.test"]);
         assert_eq!(hot_lead_recipients(&t.db, t.acme, Some(t.eve)).await.unwrap(), ["ana@acme.test"], "an owner off the team is nobody");
         assert_eq!(hot_lead_recipients(&t.db, t.acme, Some(ana)).await.unwrap(), ["ana@acme.test"]);
-    }
-
-    fn config() -> Config {
-        Config { public_url: "http://localhost:3424".into(), ..Config::test() }
-    }
-
-    struct Api {
-        base: String,
-        client: reqwest::Client,
-    }
-
-    impl Api {
-        async fn start(db: &PgPool) -> Self {
-            let state = AppState {
-                db: db.clone(),
-                cfg: Arc::new(config()),
-                events: tokio::sync::broadcast::channel(1).0,
-                rate_limits: Default::default(),
-            };
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}/api", listener.local_addr().unwrap());
-            let app = Router::new().nest("/api", crate::routes::router(&state)).with_state(state);
-            tokio::spawn(async move { axum::serve(listener, app).await });
-            Self { base, client: reqwest::Client::new() }
-        }
-
-        /// `who` is the part of their email before the @, which names their session.
-        async fn send(&self, who: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
-            let mut req = self.client.request(method, format!("{}{path}", self.base)).header("cookie", format!("splee_session=session-{who}"));
-            if let Some(body) = body {
-                req = req.json(&body);
-            }
-            let res = req.send().await.unwrap();
-            (res.status().as_u16(), res.json().await.unwrap_or(Value::Null))
-        }
-
-        async fn get(&self, who: &str, path: &str) -> Value {
-            let (status, body) = self.send(who, reqwest::Method::GET, path, None).await;
-            assert_eq!(status, 200, "{path}: {body}");
-            body
-        }
-    }
-
-    fn names(page: &Value, key: &str) -> Vec<String> {
-        let mut names: Vec<String> = page["items"].as_array().unwrap().iter().map(|i| i[key].as_str().unwrap().to_string()).collect();
-        names.sort();
-        names
-    }
-
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn the_app_assigns_filters_and_remembers_for_each_member(db: PgPool) {
-        let t = Team::new(db).await;
-        let [ana, ben, _] = t.people;
-        let api = Api::start(&t.db).await;
-        let put = reqwest::Method::PUT;
-        let (mine, bens, nobodys, theirs) =
-            (t.lead(t.project, "Ana Lead").await, t.lead(t.project, "Ben Lead").await, t.lead(t.project, "Free Lead").await, t.lead(t.beta_project, "Beta Lead").await);
-
-        // Anyone on the team can hand out a lead, but only to someone on the team, and only their own org's leads.
-        let (status, lead) = api.send("ben", put.clone(), &format!("/leads/{mine}/owner"), Some(json!({ "owner_id": ana }))).await;
-        assert_eq!((status, lead["owner_id"].as_str(), lead["owner_name"].as_str()), (200, Some(ana.to_string().as_str()), Some("Ana")));
-        let (status, _) = api.send("ben", put.clone(), &format!("/leads/{bens}/owner"), Some(json!({ "owner_id": t.eve }))).await;
-        assert_eq!(status, 400, "Eve isn't on Acme's team");
-        let (status, _) = api.send("ben", put.clone(), &format!("/leads/{theirs}/owner"), Some(json!({ "owner_id": ben }))).await;
-        assert_eq!(status, 404, "Beta's lead");
-        let bulk = |owner: Uuid| json!({ "ids": [bens, theirs], "owner_id": owner });
-        let (status, _) = api.send("ana", reqwest::Method::POST, &format!("/projects/{}/leads/assign", t.project), Some(bulk(t.eve))).await;
-        assert_eq!(status, 400);
-        let (status, body) = api.send("ana", reqwest::Method::POST, &format!("/projects/{}/leads/assign", t.project), Some(bulk(ben))).await;
-        assert_eq!((status, body["changed"].as_i64()), (200, Some(1)), "Beta's lead isn't in the project");
-        assert_eq!(t.owner(theirs).await, None);
-        let (status, _) = api.send("eve", reqwest::Method::POST, &format!("/projects/{}/leads/assign", t.project), Some(bulk(t.eve))).await;
-        assert_eq!(status, 404, "Eve can't reach Acme's project");
-
-        // Leads, Inbox and Pipeline filter by owner.
-        let leads = |who: &'static str, owner: String| {
-            let path = format!("/projects/{}/leads?owner={owner}", t.project);
-            let api = &api;
-            async move { names(&api.get(who, &path).await, "full_name") }
-        };
-        assert_eq!(leads("ana", "mine".into()).await, ["Ana Lead"]);
-        assert_eq!(leads("ben", "mine".into()).await, ["Ben Lead"]);
-        assert_eq!(leads("ben", "unassigned".into()).await, ["Free Lead"]);
-        assert_eq!(leads("ben", "everyone".into()).await, ["Ana Lead", "Ben Lead", "Free Lead"]);
-        assert_eq!(leads("ben", ana.to_string()).await, ["Ana Lead"]);
-        assert_eq!(api.send("eve", reqwest::Method::GET, &format!("/projects/{}/leads?owner=mine", t.project), None).await.0, 404);
-
-        for lead in [mine, bens, nobodys] {
-            sqlx::query("insert into email_messages (project_id, lead_id, direction, kind, status) values ($1, $2, 'inbound', 'inbound', 'received')")
-                .bind(t.project)
-                .bind(lead)
-                .execute(&t.db)
-                .await
-                .unwrap();
-        }
-        let inbox = |owner: &str| format!("/inbox?filter=needs_reply&owner={owner}");
-        let threads = |page: Value| -> Vec<String> {
-            let mut n: Vec<String> = page["items"].as_array().unwrap().iter().map(|i| i["lead"]["full_name"].as_str().unwrap().to_string()).collect();
-            n.sort();
-            n
-        };
-        assert_eq!(threads(api.get("ben", &inbox("mine")).await), ["Ben Lead"]);
-        assert_eq!(api.get("ben", &inbox("mine_or_unassigned")).await["total"], 2, "the sidebar counts Ben's and nobody's");
-        assert_eq!(api.get("ben", &inbox("")).await["total"], 3);
-        assert_eq!(api.get("eve", &inbox("")).await["total"], 0, "Beta sees none of Acme's");
-
-        crate::deals::ensure_stages(&t.db, t.acme).await.unwrap();
-        let stage: Uuid = sqlx::query_scalar("select id from deal_stages where org_id = $1 order by position limit 1").bind(t.acme).fetch_one(&t.db).await.unwrap();
-        for lead in [mine, bens] {
-            sqlx::query("insert into deals (org_id, project_id, lead_id, stage_id, value_cents) values ($1, $2, $3, $4, 100000)")
-                .bind(t.acme)
-                .bind(t.project)
-                .bind(lead)
-                .bind(stage)
-                .execute(&t.db)
-                .await
-                .unwrap();
-        }
-        let board = api.get("ben", "/pipeline?owner=mine").await;
-        let deals = board["deals"].as_array().unwrap();
-        assert_eq!((deals.len(), deals[0]["lead_name"].as_str(), deals[0]["owner_name"].as_str()), (1, Some("Ben Lead"), Some("Ben")));
-        assert_eq!(board["forecast"]["amounts"][0]["open"], 1000.0, "the forecast adds up Ben's alone");
-        assert_eq!(api.get("ben", "/pipeline").await["deals"].as_array().unwrap().len(), 2);
-        // A deal's owner is its lead's, so giving the deal to someone assigns the lead.
-        let deal = deals[0]["id"].as_str().unwrap();
-        let (status, _) = api.send("ben", reqwest::Method::PATCH, &format!("/deals/{deal}"), Some(json!({ "owner_id": ana }))).await;
-        assert_eq!(status, 200);
-        assert_eq!(t.owner(bens).await, Some(ana));
-
-        // Away and each page's filter are the member's own.
-        let patch = reqwest::Method::PATCH;
-        let (_, me) = api.send("ben", patch.clone(), "/auth/me", Some(json!({ "away": true }))).await;
-        assert_eq!(me["away"], true);
-        api.send("ben", patch.clone(), "/auth/me", Some(json!({ "view": "inbox", "owner_filter": "mine" }))).await;
-        let (_, me) = api.send("ben", patch.clone(), "/auth/me", Some(json!({ "view": "pipeline", "owner_filter": "unassigned" }))).await;
-        assert_eq!(me["owner_filters"], json!({ "inbox": "mine", "pipeline": "unassigned" }));
-        assert_eq!(api.get("ana", "/auth/me").await["owner_filters"], json!({}), "Ana's are her own");
-        let (status, _) = api.send("ben", patch.clone(), "/auth/me", Some(json!({ "view": "emails", "owner_filter": "mine" }))).await;
-        assert_eq!(status, 400);
-        let members = api.get("ana", "/organization/users").await;
-        assert_eq!(members.as_array().unwrap().iter().filter(|m| m["away"] == true).count(), 1);
-
-        // Round robin's members have to be on the team.
-        let settings = format!("/projects/{}/settings", t.project);
-        let (status, _) = api.send("ana", put.clone(), &settings, Some(json!({ "assign_rule": "round_robin", "assign_members": [ana, t.eve] }))).await;
-        assert_eq!(status, 400);
-        let (status, saved) = api.send("ana", put.clone(), &settings, Some(json!({ "assign_rule": "round_robin", "assign_members": [ben, ana, ben] }))).await;
-        assert_eq!((status, saved["assign_rule"].as_str(), saved["assign_members"].clone()), (200, Some("round_robin"), json!([ben, ana])));
-        let (status, _) = api.send("ana", put.clone(), &settings, Some(json!({ "assign_rule": "random" }))).await;
-        assert_eq!(status, 400);
-
-        // Territories are kept in upper case, without empty ones, and each person and each country is in one at most.
-        let territories = json!([{ "owner": ben, "countries": [" de", "AT", "DE"] }, { "owner": ana, "countries": [""] }]);
-        let (status, saved) = api.send("ana", put.clone(), &settings, Some(json!({ "assign_rule": "territory", "assign_territories": territories }))).await;
-        assert_eq!((status, saved["assign_rule"].as_str()), (200, Some("territory")));
-        assert_eq!(saved["assign_territories"], json!([{ "owner": ben, "countries": ["DE", "AT"] }]));
-        for wrong in [
-            json!([{ "owner": t.eve, "countries": ["FR"] }]),
-            json!([{ "owner": ben, "countries": ["DE"] }, { "owner": ana, "countries": ["de"] }]),
-            json!([{ "owner": ben, "countries": ["DE"] }, { "owner": ben, "countries": ["FR"] }]),
-            json!([{ "owner": ben, "countries": ["Germany"] }]),
-        ] {
-            assert_eq!(api.send("ana", put.clone(), &settings, Some(json!({ "assign_territories": wrong }))).await.0, 400, "{wrong}");
-        }
-        assert_eq!(api.get("ana", &settings).await["assign_territories"], json!([{ "owner": ben, "countries": ["DE", "AT"] }]));
-
-        // Follow-ups saved before their check got stricter, sent back unchanged with the rest of the form, don't block a save.
-        let legacy = json!([{ "delay_days": 3, "enabled": true }, { "delay_days": 45 }]);
-        sqlx::query("update project_settings set follow_ups = $2 where project_id = $1").bind(t.project).bind(&legacy).execute(&t.db).await.unwrap();
-        let (status, _) = api.send("ana", put.clone(), &settings, Some(json!({ "assign_rule": "off", "follow_ups": legacy }))).await;
-        assert_eq!(status, 200);
-        let (status, _) = api.send("ana", put.clone(), &settings, Some(json!({ "follow_ups": [{ "delay_days": 45, "enabled": true }] }))).await;
-        assert_eq!(status, 400, "a change is checked");
-
-        // Removing someone hands their leads back to nobody.
-        assign(&t.db, t.acme, &[nobodys], Some(ben)).await.unwrap();
-        let (status, _) = api.send("ana", reqwest::Method::DELETE, &format!("/organization/users/{ben}"), None).await;
-        assert_eq!(status, 200);
-        assert_eq!((t.owner(nobodys).await, t.owner(mine).await), (None, Some(ana)));
-        // The settings still name him, and any settings page sends them back on save, which drops him. Someone who was never
-        // on the team is still refused.
-        let draft = api.get("ana", &settings).await;
-        let resend = json!({ "assign_members": draft["assign_members"], "assign_territories": draft["assign_territories"], "daily_email_limit": 40 });
-        let (status, saved) = api.send("ana", put.clone(), &settings, Some(resend)).await;
-        assert_eq!((status, saved["assign_members"].clone(), saved["assign_territories"].clone()), (200, json!([ana]), json!([])));
-        assert_eq!(api.send("ana", put.clone(), &settings, Some(json!({ "assign_members": [ana, t.eve] }))).await.0, 400);
-        let territory = json!([{ "owner": t.eve, "countries": ["FR"] }]);
-        assert_eq!(api.send("ana", put, &settings, Some(json!({ "assign_territories": territory }))).await.0, 400);
     }
 }

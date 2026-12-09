@@ -2,18 +2,15 @@
 
 import { useRouter } from "next/navigation";
 import { use, useState } from "react";
-import { CalendarCheck, Clock, Flame, Layers, MailWarning, Pause, Play, Plus, TriangleAlert } from "lucide-react";
+import { Clock, Layers, MailWarning, Pause, Play, Plus, TriangleAlert } from "lucide-react";
 import useSWR, { useSWRConfig } from "swr";
 import { toast } from "sonner";
 import { PageBody, PageHeader } from "@/components/app/page-header";
-import { AutopilotCard } from "@/components/app/work/autopilot-card";
 import { CampaignsTable } from "@/components/app/work/campaigns-table";
 import { CompanyProfile } from "@/components/app/work/company-profile";
-import { LeadModal } from "@/components/app/work/lead-modal";
 import { DailyChart } from "@/components/app/work/daily-chart";
 import { type Kpi, KpiCard, replyRate } from "@/components/app/work/kpi-card";
 import { RunProgress, useProjectRuns } from "@/components/app/work/run-progress";
-import { ReasonList } from "@/components/app/work/score";
 import { SetupChecklist } from "@/components/app/work/setup-checklist";
 import { ListSkeleton, LoadError, MicroLabel, toastError } from "@/components/app/work/states";
 import { ProjectStatusBadge } from "@/components/app/work/status";
@@ -21,8 +18,8 @@ import { Button, LinkButton } from "@/components/ui/button";
 import { Address, Card, EmptyState, Favicon, Skeleton } from "@/components/ui/misc";
 import { api, ApiError } from "@/lib/api";
 import { bouncing, wholePercent } from "@/lib/mailbox";
-import type { Lead, LeadRow, Mailbox, MailboxStats, ProjectDetail, ProjectSettings, ProjectStats } from "@/lib/types";
-import { dayTime, money, num, timeAgo, zoneName } from "@/lib/utils";
+import type { Mailbox, MailboxStats, ProjectDetail, ProjectSettings, ProjectStats } from "@/lib/types";
+import { money, num, timeAgo, zoneName } from "@/lib/utils";
 import { fetcher } from "@/hooks/use-me";
 
 export default function OverviewPage({ params }: PageProps<"/app/p/[projectId]">) {
@@ -74,9 +71,6 @@ export default function OverviewPage({ params }: PageProps<"/app/p/[projectId]">
           <Campaigns projectId={projectId} />
           <div className="flex flex-col gap-4">
             {!sending && <SetupChecklist projectId={projectId} settings={settings} />}
-            <AutopilotCard projectId={projectId} />
-            <Hottest projectId={projectId} />
-            <UpcomingCalls projectId={projectId} />
             <CompanyProfile project={project} />
           </div>
         </div>
@@ -121,13 +115,12 @@ function MailboxNotice() {
   // Polled like the reply poller (every minute), so a mailbox that breaks while this page is open shows up.
   const { data } = useSWR<Mailbox[]>("/mailboxes", fetcher, { refreshInterval: 60_000 });
   // The sender marks a mailbox "error" when SMTP fails. The reply poller only records last_error, and clears it on its next
-  // good poll. Without IMAP, an active mailbox's last_error is a stale SMTP error from before it was resumed. A signed-out
-  // mailbox is listed even when paused, since nobody reads its replies either.
-  const broken = data?.filter((m) => m.needs_reconnect || m.status === "error" || (m.status === "active" && m.imap_host && m.last_error)) ?? [];
+  // good poll. Without IMAP, an active mailbox's last_error is a stale SMTP error from before it was resumed.
+  const broken = data?.filter((m) => m.status === "error" || (m.status === "active" && m.imap_host && m.last_error)) ?? [];
   if (!data || broken.length === 0) return null;
   const sendingStopped = !data.some((m) => m.status === "active");
   // The sender tests a mailbox with recheck_at again itself. The rest wait for someone to fix them.
-  const needsFixing = broken.some((m) => m.needs_reconnect || m.status !== "error" || !m.recheck_at);
+  const needsFixing = broken.some((m) => m.status !== "error" || !m.recheck_at);
   return (
     <Card className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
       <MailWarning className="size-4 text-red-600" />
@@ -138,25 +131,19 @@ function MailboxNotice() {
             <span className="font-medium">
               <Address email={m.email} />
             </span>{" "}
-            {m.needs_reconnect
-              ? "was signed out, so it can't send or read replies until you reconnect it."
-              : m.status !== "error"
-                ? "can't read replies"
-                : m.recheck_at
-                  ? "can't send, and Splee tests it again on its own"
-                  : "can't send"}
-            {!m.needs_reconnect && (
-              <>
-                :{" "}
-                <span className="text-muted-foreground">{m.last_error}</span>
-              </>
-            )}
+            {m.status !== "error"
+              ? "can't read replies"
+              : m.recheck_at
+                ? "can't send, and Splee tests it again on its own"
+                : "can't send"}
+            :{" "}
+            <span className="text-muted-foreground">{m.last_error}</span>
           </p>
         ))}
         {sendingStopped && <p className="font-medium text-red-700">Nothing is going out until a mailbox works again.</p>}
       </div>
       <LinkButton href="/app/domains" variant="outline" size="sm" className="max-sm:grow">
-        {broken.every((m) => m.needs_reconnect) ? "Reconnect mailbox" : needsFixing ? "Fix mailbox" : "View mailboxes"}
+        {needsFixing ? "Fix mailbox" : "View mailboxes"}
       </LinkButton>
     </Card>
   );
@@ -257,8 +244,7 @@ function Stats({ projectId }: { projectId: string }) {
       note: t && replyRate(t.replies, t.contacted),
     },
     { label: "Hot leads", value: t && num(t.hot) },
-    { label: "Meetings", value: t && num(t.meetings) },
-    // Cost per hot lead sits under Spend rather than in a seventh tile, so the six fill every row at 2, 3 and 6 columns.
+    // Cost per hot lead sits under Spend rather than in its own tile.
     {
       label: "Spend",
       value: t && money(t.spend_micros),
@@ -272,7 +258,7 @@ function Stats({ projectId }: { projectId: string }) {
 
   return (
     <>
-      <KpiCard kpis={kpis} className="grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 xl:divide-x xl:divide-border" />
+      <KpiCard kpis={kpis} className="grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 xl:divide-x xl:divide-border" />
       <Card className="p-5">
         <MicroLabel className="mb-3">Last 30 days</MicroLabel>
         {data ? <DailyChart daily={data.daily} /> : <Skeleton className="h-48" />}
@@ -310,86 +296,6 @@ function Campaigns({ projectId }: { projectId: string }) {
       ) : (
         <CampaignsTable projectId={projectId} segments={data.segments} />
       )}
-    </Card>
-  );
-}
-
-/** What they did. A lead keeps its four strongest reasons, which can all be fit ones, and then those show instead. */
-const whyHot = (l: LeadRow) => {
-  const intent = l.score_reasons.filter((r) => r.kind === "intent");
-  return intent.length ? intent : l.score_reasons;
-};
-
-/** The five leads with the most intent, with what they did. Hidden until a lead has some. */
-function Hottest({ projectId }: { projectId: string }) {
-  const { data, mutate } = useSWR<LeadRow[]>(`/projects/${projectId}/leads/hottest`, fetcher);
-  const [open, setOpen] = useState<string | null>(null);
-  if (!data?.length) return null;
-  return (
-    <Card className="overflow-hidden">
-      <MicroLabel className="px-5 pt-4 pb-2">Hottest right now</MicroLabel>
-      <ul>
-        {data.map((l) => (
-          <li key={l.id} className="border-t border-border first:border-t-0">
-            <button onClick={() => setOpen(l.id)} className="flex w-full items-start gap-3 px-5 py-2.5 text-left hover:bg-accent">
-              <Flame className="mt-0.5 size-4 shrink-0 text-amber-600" />
-              <span className="min-w-0 flex-1">
-                <span className="flex items-baseline justify-between gap-3">
-                  <span className="truncate text-sm font-medium">{l.full_name || l.email}</span>
-                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums" title={`Intent ${l.score_intent} of 50, score ${l.score} of 100`}>
-                    {l.score_intent}/50
-                  </span>
-                </span>
-                {l.company_name && <span className="block truncate text-xs text-muted-foreground">{l.company_name}</span>}
-                <ReasonList reasons={whyHot(l)} className="mt-1.5 flex-col gap-1 text-xs" />
-              </span>
-            </button>
-          </li>
-        ))}
-      </ul>
-      <LeadModal
-        leadId={open}
-        onClose={() => {
-          setOpen(null);
-          mutate();
-        }}
-      />
-    </Card>
-  );
-}
-
-/** Calls leads booked through a scheduling tool, soonest first. Hidden until there is one. */
-function UpcomingCalls({ projectId }: { projectId: string }) {
-  const { data, mutate } = useSWR<Lead[]>(`/projects/${projectId}/meetings`, fetcher);
-  const [open, setOpen] = useState<string | null>(null);
-  if (!data?.length) return null;
-  return (
-    <Card className="overflow-hidden">
-      <MicroLabel className="px-5 pt-4 pb-2">Upcoming calls</MicroLabel>
-      <ul>
-        {data.map((l) => (
-          <li key={l.id} className="border-t border-border first:border-t-0">
-            <button onClick={() => setOpen(l.id)} className="flex w-full items-start gap-3 px-5 py-2.5 text-left hover:bg-accent">
-              <CalendarCheck className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-              <span className="min-w-0">
-                <span className="block truncate text-sm font-medium">{l.full_name || l.email}</span>
-                <span className="block text-xs text-muted-foreground">
-                  {dayTime(l.meeting_at!)}
-                  {l.company_name && ` · ${l.company_name}`}
-                </span>
-              </span>
-            </button>
-          </li>
-        ))}
-      </ul>
-      {/* The modal only refreshes lead lists, so pick up edits made in it when it closes. */}
-      <LeadModal
-        leadId={open}
-        onClose={() => {
-          setOpen(null);
-          mutate();
-        }}
-      />
     </Card>
   );
 }

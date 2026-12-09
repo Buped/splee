@@ -2,12 +2,23 @@
 //! month (UTC), counted from what its sent emails cost at their mailbox's price per email. Once the month's spend reaches it, the
 //! sender holds first emails and follow-ups until the 1st or a higher cap. Replies to leads still go out, as with the daily limit.
 
+use chrono::{Datelike, TimeZone, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::autopilot::{month_start, next_month};
 use crate::models::Ts;
+
+/// The 1st of the month of `now`, at midnight UTC.
+pub fn month_start(now: Ts) -> Ts {
+    Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0).single().expect("the first of a month at midnight UTC exists")
+}
+
+/// The 1st of the month after `now`'s, at midnight UTC.
+pub fn next_month(now: Ts) -> Ts {
+    let (year, month) = if now.month() == 12 { (now.year() + 1, 1) } else { (now.year(), now.month() + 1) };
+    Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0).single().expect("the first of a month at midnight UTC exists")
+}
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Cap {

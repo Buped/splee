@@ -8,7 +8,6 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::util_input;
-use crate::audit::{self, Target};
 use crate::auth::Auth;
 use crate::crypto::encrypt;
 use crate::error::{AppError, AppResult};
@@ -106,10 +105,10 @@ struct MailboxBody {
     total_daily_limit: Option<i32>,
     hold_until_warm: Option<bool>,
     /// Whose mailbox it is, or a present null for nobody. A new one is whoever connects it, unless this says otherwise.
-    #[serde(default, deserialize_with = "crate::deals::nullable")]
+    #[serde(default, deserialize_with = "crate::routes::util_input::nullable")]
     owner_id: Option<Option<Uuid>>,
     /// Another of the org's mailboxes that replies should go to, or a present null for this one. Only on a PATCH.
-    #[serde(default, deserialize_with = "crate::deals::nullable")]
+    #[serde(default, deserialize_with = "crate::routes::util_input::nullable")]
     reply_to_mailbox_id: Option<Option<Uuid>>,
 }
 
@@ -245,7 +244,6 @@ async fn create(State(state): State<AppState>, auth: Auth, Json(body): Json<Mail
         AppError::Conflict(_) => AppError::Conflict("This mailbox is already connected".into()),
         other => other,
     })?;
-    audit::record(&state.db, &auth, "mailbox.connected", Target::new("mailbox", mailbox.id, &mailbox.email), json!({ "provider": "smtp" })).await;
     Ok(Json(mailbox))
 }
 
@@ -277,11 +275,6 @@ async fn update(
     }
     let secret = &state.cfg.app_secret;
     let encrypt_new = |p: &Option<String>| p.as_deref().filter(|p| !p.is_empty()).map(|p| encrypt(secret, p));
-    // Resuming a mailbox the Deliverability check held sends through the problems it has now. Only a new one holds it again.
-    let resumed_through = match (body.status.as_deref(), mailbox.health_held_at) {
-        (Some("active"), Some(_)) => Some(crate::deliverability::at_risk_now(&state.db, auth.org_id, mailbox.id).await?),
-        _ => None,
-    };
     let mailbox = sqlx::query_as::<_, Mailbox>(
         "update mailboxes set
            email = coalesce($2, email),
@@ -314,11 +307,9 @@ async fn update(
            warmup_daily_cap = coalesce($21, warmup_daily_cap),
            total_daily_limit = coalesce($22, total_daily_limit),
            hold_until_warm = coalesce($23, hold_until_warm),
-           health_ack = coalesce($24, health_ack),
-           health_held_at = case when $14 = 'active' then null else health_held_at end,
-           owner_id = case when $25 then $26 else owner_id end,
-           min_gap_minutes = coalesce($27, min_gap_minutes),
-           reply_to_mailbox_id = case when $28 then $29 else reply_to_mailbox_id end
+           owner_id = case when $24 then $25 else owner_id end,
+           min_gap_minutes = coalesce($26, min_gap_minutes),
+           reply_to_mailbox_id = case when $27 then $28 else reply_to_mailbox_id end
          where id = $1 returning *",
     )
     .bind(mailbox.id)
@@ -344,7 +335,6 @@ async fn update(
     .bind(body.warmup_daily_cap)
     .bind(body.total_daily_limit)
     .bind(body.hold_until_warm)
-    .bind(resumed_through)
     .bind(body.owner_id.is_some())
     .bind(body.owner_id.flatten())
     .bind(body.min_gap_minutes)
@@ -383,7 +373,6 @@ async fn remove(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>)
         .await?;
     sqlx::query("delete from mailboxes where id = $1").bind(mailbox.id).execute(&mut *tx).await?;
     tx.commit().await?;
-    audit::record(&state.db, &auth, "mailbox.removed", Target::new("mailbox", mailbox.id, &mailbox.email), json!({})).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -449,12 +438,12 @@ mod tests {
             users.push(user);
         }
         let cfg = Config { app_secret: "0123456789abcdef0123456789abcdef".into(), ..Config::test() };
-        let state = AppState { db, cfg: Arc::new(cfg), events: tokio::sync::broadcast::channel(16).0, rate_limits: Default::default() };
+        let state = AppState { db, cfg: Arc::new(cfg), events: tokio::sync::broadcast::channel(16).0 };
         Seeded { state, org, other_org, admin: users[0], member: users[1] }
     }
 
     fn as_user(user: Uuid, org_id: Uuid, role: &str) -> Auth {
-        Auth { user_id: user, org_id, role: role.into(), token_hash: String::new() }
+        Auth { user_id: user, org_id }
     }
 
     fn body(value: Value) -> Json<MailboxBody> {
@@ -519,7 +508,6 @@ mod tests {
         for (value, want) in refused {
             assert_eq!(message(connect(&s, value.clone()).await), want, "{value}");
         }
-        assert!(matches!(create(State(s.state.clone()), as_user(s.member, s.org, "member"), body(good.clone())).await, Err(AppError::Forbidden(_))));
         assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from mailboxes").fetch_one(&s.state.db).await.unwrap(), 0);
 
         // Left out, a mailbox sends over STARTTLS on 587 with its address as the login, reads no inbox, and belongs to who
@@ -557,8 +545,6 @@ mod tests {
             );
         }
 
-        let audit: Vec<String> = sqlx::query_scalar("select target_label from audit_events where action = 'mailbox.connected' order by target_label").fetch_all(&s.state.db).await.unwrap();
-        assert_eq!(audit, ["dana@acme.example", "high@acme.example", "low@acme.example", "ops@acme.example", "sam@acme.example"]);
         let Json(listed) = list(State(s.state.clone()), as_user(s.member, s.org, "member")).await.unwrap();
         assert_eq!(listed.len(), 5);
         let Json(theirs) = list(State(s.state.clone()), as_user(s.admin, s.other_org, "admin")).await.unwrap();
@@ -599,7 +585,6 @@ mod tests {
             assert_eq!(message(edit(&s, mailbox.id, value.clone()).await), want, "{value}");
             assert_eq!(saved(&s, mailbox.id).await, before, "{value}");
         }
-        assert!(matches!(update(State(s.state.clone()), as_user(s.member, s.org, "member"), Path(mailbox.id), body(json!({ "daily_limit": 5 }))).await, Err(AppError::Forbidden(_))));
         assert!(matches!(update(State(s.state.clone()), as_user(s.admin, s.other_org, "admin"), Path(mailbox.id), body(json!({ "daily_limit": 5 }))).await, Err(AppError::NotFound)));
         assert_eq!(saved(&s, mailbox.id).await, before);
 
@@ -632,14 +617,12 @@ mod tests {
         let on = edit(&s, mailbox.id, json!({ "warmup": true })).await.unwrap();
         assert_eq!((on.warmup, on.warmup_started_on, on.warmup_next_at), (true, None, None), "the warmup worker starts it again from day one");
 
-        // Resuming a mailbox clears why it was paused, and the Deliverability check's hold.
-        sqlx::query("update mailboxes set status = 'paused', last_error = 'Bounce rate 9%', health_held_at = now() where id = $1").bind(mailbox.id).execute(&s.state.db).await.unwrap();
+        // Resuming a mailbox clears why it was paused.
+        sqlx::query("update mailboxes set status = 'paused', last_error = 'Bounce rate 9%' where id = $1").bind(mailbox.id).execute(&s.state.db).await.unwrap();
         let still_paused = edit(&s, mailbox.id, json!({ "daily_limit": 10 })).await.unwrap();
-        assert_eq!((still_paused.status.as_str(), still_paused.last_error.as_str(), still_paused.health_held_at.is_some()), ("paused", "Bounce rate 9%", true));
+        assert_eq!((still_paused.status.as_str(), still_paused.last_error.as_str()), ("paused", "Bounce rate 9%"));
         let resumed = edit(&s, mailbox.id, json!({ "status": "active" })).await.unwrap();
-        assert_eq!((resumed.status.as_str(), resumed.last_error.as_str(), resumed.health_held_at), ("active", "", None));
-        let ack: Vec<String> = sqlx::query_scalar("select health_ack from mailboxes where id = $1").bind(mailbox.id).fetch_one(&s.state.db).await.unwrap();
-        assert!(ack.is_empty(), "{ack:?}: nothing is at risk on a mailbox that hasn't sent");
+        assert_eq!((resumed.status.as_str(), resumed.last_error.as_str()), ("active", ""));
     }
 
     #[sqlx::test]
@@ -681,7 +664,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(remove(State(s.state.clone()), as_user(s.member, s.org, "member"), Path(gone.id)).await, Err(AppError::Forbidden(_))));
         assert!(matches!(remove(State(s.state.clone()), as_user(s.admin, s.other_org, "admin"), Path(gone.id)).await, Err(AppError::NotFound)));
         assert_eq!(remove(State(s.state.clone()), as_user(s.admin, s.org, "admin"), Path(gone.id)).await.unwrap().0, json!({ "ok": true }));
 
@@ -697,8 +679,6 @@ mod tests {
         assert_eq!(own, [kept.id], "a campaign's own pick loses it too");
         let left: Vec<Uuid> = sqlx::query_scalar("select id from mailboxes").fetch_all(&s.state.db).await.unwrap();
         assert_eq!(left, [kept.id]);
-        let audit: Vec<String> = sqlx::query_scalar("select target_label from audit_events where action = 'mailbox.removed'").fetch_all(&s.state.db).await.unwrap();
-        assert_eq!(audit, ["gone@acme.example"]);
     }
 
     // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.

@@ -48,8 +48,6 @@ struct SendingProject {
     #[sqlx(flatten)]
     hours: SendHours,
     paused: bool,
-    autopilot: bool,
-    autopilot_lead_cap: i32,
     monthly_cap_micros: Option<i64>,
     match_provider: bool,
     lead_time_zone: bool,
@@ -132,7 +130,7 @@ pub async fn tick(state: &AppState) -> anyhow::Result<()> {
     schedule_follow_ups(state).await?;
     let projects = sqlx::query_as::<_, SendingProject>(
         "select p.id, p.org_id, s.daily_email_limit, s.timezone, s.send_days, s.days_off, s.send_start_hour, s.send_end_hour, s.paused,
-                s.autopilot, s.autopilot_lead_cap, s.monthly_cap_micros, s.match_provider,
+                s.monthly_cap_micros, s.match_provider,
                 s.lead_time_zone, s.mailbox_ids, s.company_daily_limit
          from projects p join project_settings s on s.project_id = p.id
          where p.org_id is not null and exists (
@@ -256,9 +254,9 @@ async fn send_project(state: &AppState, p: &SendingProject) -> anyhow::Result<()
                 -- A first email to a company that had its first emails for today waits too, so it can't hold back other companies.
                 and not {company_full}
                 -- So does one whose picked mailboxes are all full, so it can't hold back a campaign that picks others. A follow-up
-                -- goes from the pick too once its thread's mailbox is gone, rather than active or held by Deliverability (pick_from).
+                -- goes from the pick too once its thread's mailbox is gone, rather than active (pick_from).
                 and not ((e.kind = 'initial' or not exists (select 1 from mailboxes t where t.id = {THREAD_MAILBOX}
-                                                            and (t.status = 'active' or (t.status = 'paused' and t.health_held_at is not null))))
+                                                            and t.status = 'active'))
                          and case when e.segment_id = any($14) then e.segment_id = any($15) else $16 end)
             ) r on r.id = e.id
           where r.room is null or r.nth <= r.room
@@ -289,15 +287,9 @@ async fn send_project(state: &AppState, p: &SendingProject) -> anyhow::Result<()
     .fetch_all(&state.db)
     .await?;
 
-    // On autopilot, first emails also stop at the month's cap on new leads. Follow-ups go to leads already contacted.
-    let mut new_leads = if p.autopilot && due.iter().any(|e| e.kind == "initial") {
-        i64::from(p.autopilot_lead_cap) - crate::autopilot::contacted_since(&state.db, p.id, crate::autopilot::month_start(now)).await?
-    } else {
-        i64::MAX
-    };
     // Past the month's cap, cold emails wait for the 1st. Replies to leads still go out.
     let mut cap_left = match p.monthly_cap_micros {
-        Some(cap) => cap - monthly_cap::spent_since(&state.db, p.id, crate::autopilot::month_start(now)).await?,
+        Some(cap) => cap - monthly_cap::spent_since(&state.db, p.id, monthly_cap::month_start(now)).await?,
         None => i64::MAX,
     };
     // Replies sent in this tick also use up the day's room, so cold emails stop at the limit rather than one past it.
@@ -308,14 +300,10 @@ async fn send_project(state: &AppState, p: &SendingProject) -> anyhow::Result<()
             continue;
         }
         if email.kind == "initial" {
-            if new_leads <= 0 {
-                continue;
-            }
             // The query leaves out companies that were full when it ran. One it picked twice is full after the first send.
             if p.company_daily_limit.is_some() && company_is_full(&state.db, email.id, day_start, p.company_daily_limit).await? {
                 continue;
             }
-            new_leads -= 1;
         }
         let id = email.id;
         deliver(state, p, &own_mailboxes, email).await?;
@@ -534,14 +522,6 @@ pub(crate) async fn pick_from(
     if let Some(mb) = available.iter().find(|m| m.id == wanted) {
         return Ok(Some(mb.clone()));
     }
-    // A mailbox Deliverability held keeps its threads waiting for the user to resume it, rather than moving them to another sender.
-    let held: bool = sqlx::query_scalar("select exists (select 1 from mailboxes where id = $1 and status = 'paused' and health_held_at is not null)")
-        .bind(wanted)
-        .fetch_one(db)
-        .await?;
-    if held {
-        return Ok(None);
-    }
     let thread_mailbox = sqlx::query_as::<_, Mailbox>("select * from mailboxes where id = $1 and status = 'active'")
         .bind(wanted)
         .fetch_optional(db)
@@ -620,6 +600,21 @@ pub(super) fn with_footer(kind: &str, body: &str, unsubscribe_page: &str, langua
     }
 }
 
+/// with_footer for UNSUBSCRIBE_REPLY: the configured line instead of a link, on first emails and follow-ups only.
+pub(super) fn with_reply_footer(kind: &str, body: &str, line: &str) -> String {
+    if kind == "initial" || kind == "follow_up" {
+        format!("{}\n\n--\n{}", body.trim_end(), line.trim())
+    } else {
+        body.trim_end().to_string()
+    }
+}
+
+/// A mailto List-Unsubscribe target: mail clients' unsubscribe button then writes to the sending mailbox, and the reply is
+/// classified as an unsubscribe.
+pub(super) fn unsubscribe_mailto(mailbox: &str) -> String {
+    format!("mailto:{mailbox}?subject=leiratkozom")
+}
+
 /// The project's campaigns that pick their own mailboxes, each with its pick.
 async fn own_mailboxes(db: &sqlx::PgPool, project: Uuid) -> anyhow::Result<HashMap<Uuid, Vec<Uuid>>> {
     let rows = sqlx::query_as::<_, (Uuid, Vec<Uuid>)>("select id, mailbox_ids from segments where project_id = $1 and mailbox_ids is not null")
@@ -691,7 +686,12 @@ async fn deliver(state: &AppState, p: &SendingProject, own_mailboxes: &HashMap<U
     let one_click = format!("{}/api/unsubscribe/{}", state.cfg.unsubscribe_url, lead.unsubscribe_token);
     // Saved as sent, so the app shows the signature the lead got.
     let email = EmailMessage { body: as_mailbox(&state.db, &email, &mb).await?, ..email };
-    let body = with_footer(&email.kind, &email.body, &unsubscribe_page, &email.language);
+    // UNSUBSCRIBE_REPLY: no page to link to (Splee runs on a PC nobody can reach), so people reply to unsubscribe. The reply
+    // is classified as "unsubscribe" and suppresses the lead like the page would.
+    let (body, list_unsubscribe) = match state.cfg.unsubscribe_reply.as_deref() {
+        Some(line) => (with_reply_footer(&email.kind, &email.body, line), unsubscribe_mailto(&mb.email)),
+        None => (with_footer(&email.kind, &email.body, &unsubscribe_page, &email.language), one_click),
+    };
     let tracked = crate::tracking::prepare(state, &email, &mb, &body).await?;
     // A reply waits in the queue a while, so an address put on the do-not-contact list meanwhile still comes off.
     let suppressed = super::suppressed_among(&state.db, org_id, email.project_id, &email.cc_emails).await?;
@@ -714,7 +714,7 @@ async fn deliver(state: &AppState, p: &SendingProject, own_mailboxes: &HashMap<U
             message_id: &message_id,
             in_reply_to: in_reply_to.as_deref(),
             references: if in_reply_to.is_some() { &references } else { &[] },
-            unsubscribe_url: Some(&one_click),
+            unsubscribe_url: Some(&list_unsubscribe),
             warmup: None,
             html: tracked.html.as_deref(),
             cc: &cc,
@@ -731,7 +731,7 @@ async fn deliver(state: &AppState, p: &SendingProject, own_mailboxes: &HashMap<U
     };
     let transport = match smtp::transport(state, &mb).await {
         Ok(t) => t,
-        Err(e) => return mailbox_failed(state, &mb, &email, &e.to_string(), recheck_after_setup(&e)).await,
+        Err(e) => return mailbox_failed(state, &mb, &email, &e.to_string(), None).await,
     };
     let raw = message.formatted();
 
@@ -866,19 +866,13 @@ pub(super) fn recheck_after(e: &lettre::transport::smtp::Error) -> Option<i32> {
     }
 }
 
-/// When the sender tests a mailbox again whose transport couldn't be set up. Only a sign-in provider that was down or busy
-/// is worth it. A bad setting or a revoked sign-in waits for someone.
-pub(super) fn recheck_after_setup(e: &anyhow::Error) -> Option<i32> {
-    super::oauth::retry_later(e).then_some(RECHECK_MINUTES)
-}
-
 /// Tests the mailboxes stopped by an unreachable server or a sending quota, and puts each one back to work once its server
 /// answers again. A quota that hasn't reset yet stops it again on its next send.
 pub async fn recheck_mailboxes(state: &AppState) -> anyhow::Result<()> {
     let due = sqlx::query_as::<_, Mailbox>("select * from mailboxes where status = 'error' and recheck_at <= now()").fetch_all(&state.db).await?;
     for mb in due {
         let (status, error, recheck) = match smtp::transport(state, &mb).await {
-            Err(e) => ("error", e.to_string(), recheck_after_setup(&e).is_some()),
+            Err(e) => ("error", e.to_string(), false),
             Ok(t) => match t.test_connection().await {
                 Ok(true) => ("active", String::new(), false),
                 // Lettre hides why NOOP failed, but the login had already worked, so testing again can't lock the account.
@@ -943,12 +937,6 @@ async fn record_sent(
     }
 
     tx.commit().await?;
-    // The body as written, without the unsubscribe footer. Keep in sync with the email_sent note on the integrations page.
-    let sent = json!({
-        "id": email.id, "kind": email.kind, "step": email.step, "subject": email.subject, "body": email.body,
-        "from": mb.email, "to": to, "message_id": message_id,
-    });
-    crate::hooks::send_lead_event(state, lead.project_id, "email_sent", lead, Some(("email", sent))).await;
     Ok(())
 }
 
@@ -972,10 +960,14 @@ async fn queue_linkedin<'e, E: sqlx::PgExecutor<'e>>(db: E, lead: Uuid) -> sqlx:
     Ok(())
 }
 
+/// The lead's last email sent, as `last` (step, at). Joined laterally on a lead aliased `l`, `join {LAST_STEP} on true`.
+const LAST_STEP: &str = "lateral (select e.step, e.sent_at as at from email_messages e
+       where e.lead_id = l.id and e.direction = 'outbound' and e.kind in ('initial', 'follow_up') and e.status = 'sent'
+       order by e.step desc limit 1) last";
+
 /// Leads whose next follow-up is due within 12 hours get one written by the agent. A campaign brought over from another tool
 /// follows its own steps and their delays and stops after its last one. Other campaigns follow their own follow-ups, else the
-/// project's (FOLLOW_UPS), where a call step waits for its call to be logged or skipped (calls.rs), and the email after it
-/// counts its delay from then.
+/// project's (FOLLOW_UPS),.
 pub(crate) async fn schedule_follow_ups(state: &AppState) -> anyhow::Result<()> {
     let due: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(&format!(
         "select l.project_id, p.org_id, l.id
@@ -1001,7 +993,7 @@ pub(crate) async fn schedule_follow_ups(state: &AppState) -> anyhow::Result<()> 
                            and (r.status in ('queued', 'running') or r.created_at > now() - interval '6 hours')
                            and r.input -> 'lead_ids' ? l.id::text)
          limit 200",
-        LAST_STEP = crate::calls::LAST_STEP,
+        LAST_STEP = LAST_STEP,
         COMPANY_REPLIED = super::COMPANY_REPLIED,
         FOLLOW_UPS = super::FOLLOW_UPS,
     ))
@@ -1073,7 +1065,8 @@ mod tests {
 
     use super::{
         Family, MAX_DEFERRALS, campaign_status, company_is_full, defer, mailboxes_with_room, optimize, own_mailboxes, pick_mailbox,
-        queue_linkedin, replace_guessed, rewrite, send_from, swap_link, swap_signature, with_footer,
+        queue_linkedin, replace_guessed, rewrite, send_from, swap_link, swap_signature, unsubscribe_mailto, with_footer,
+        with_reply_footer,
     };
     use crate::models::{EmailMessage, Lead};
     use crate::verify::Found;
@@ -1087,6 +1080,15 @@ mod tests {
         // English for emails written before languages, and replies get no footer in any language.
         assert_eq!(with_footer("initial", "Hi", page, ""), "Hi\n\n--\nNot relevant? Unsubscribe: https://s.example/unsubscribe/t1");
         assert_eq!(with_footer("auto_reply", "Hallo", page, "de"), "Hallo");
+    }
+
+    #[test]
+    fn reply_unsubscribe_puts_the_line_on_outreach_and_a_mailto_header() {
+        let line = "Ha nem szeretnél több levelet, csak írd vissza: leiratkozom.";
+        assert_eq!(with_reply_footer("initial", "Helló!\n", line), format!("Helló!\n\n--\n{line}"));
+        assert_eq!(with_reply_footer("follow_up", "Szia", line), format!("Szia\n\n--\n{line}"));
+        assert_eq!(with_reply_footer("auto_reply", "Köszönöm", line), "Köszönöm");
+        assert_eq!(unsubscribe_mailto("dan@example.com"), "mailto:dan@example.com?subject=leiratkozom");
     }
 
     #[test]
@@ -1111,56 +1113,6 @@ mod tests {
         assert_eq!(swap_signature("Worth a chat?", "", "Jo"), "Worth a chat?\n\nJo");
         // Edited by hand to end some other way, so it's sent as it is.
         assert_eq!(swap_signature("Worth a chat?\n\nCheers, Alex B", "Alex", "Jo"), "Worth a chat?\n\nCheers, Alex B");
-    }
-
-    // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn first_emails_wait_once_autopilot_reaches_its_lead_cap(db: PgPool) {
-        let org: Uuid = sqlx::query_scalar("insert into organizations (name) values ('Test') returning id").fetch_one(&db).await.unwrap();
-        let project: Uuid =
-            sqlx::query_scalar("insert into projects (org_id, name) values ($1, 'Test') returning id").bind(org).fetch_one(&db).await.unwrap();
-        sqlx::query(
-            "insert into project_settings (project_id, paused, send_days, send_start_hour, send_end_hour, autopilot, autopilot_lead_cap)
-             values ($1, false, '{1,2,3,4,5,6,7}', 0, 24, true, 1)",
-        )
-        .bind(project)
-        .execute(&db)
-        .await
-        .unwrap();
-        // One lead emailed this month already. The next is on the do-not-contact list, so a send attempt cancels it
-        // without SMTP, and an email the cap holds stays approved.
-        sqlx::query(
-            "with l as (insert into leads (project_id, email, status) values ($1, 'ana@sent.example', 'contacted') returning id)
-             insert into email_messages (project_id, lead_id, direction, kind, status, sent_at) select $1, id, 'outbound', 'initial', 'sent', now() from l",
-        )
-        .bind(project)
-        .execute(&db)
-        .await
-        .unwrap();
-        sqlx::query("insert into suppressions (org_id, value, kind, reason) values ($1, 'bo@held.example', 'email', 'manual')")
-            .bind(org)
-            .execute(&db)
-            .await
-            .unwrap();
-        let email: Uuid = sqlx::query_scalar(
-            "with l as (insert into leads (project_id, email, status) values ($1, 'bo@held.example', 'queued') returning id)
-             insert into email_messages (project_id, lead_id, direction, kind, status) select $1, id, 'outbound', 'initial', 'approved' from l
-             returning id",
-        )
-        .bind(project)
-        .fetch_one(&db)
-        .await
-        .unwrap();
-        let state = crate::autopilot::tests::state(db.clone());
-        let status = || sqlx::query_scalar::<_, String>("select status from email_messages where id = $1").bind(email).fetch_one(&db);
-
-        super::tick(&state).await.unwrap();
-        assert_eq!(status().await.unwrap(), "approved");
-
-        sqlx::query("update project_settings set autopilot = false").execute(&db).await.unwrap();
-        super::tick(&state).await.unwrap();
-        assert_eq!(status().await.unwrap(), "cancelled");
     }
 
     // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
@@ -1209,7 +1161,7 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let status = |id: Uuid| sqlx::query_scalar::<_, String>("select status from email_messages where id = $1").bind(id).fetch_one(&db);
 
         super::tick(&state).await.unwrap();
@@ -1268,7 +1220,7 @@ mod tests {
             .fetch_one(&db)
         };
         let (own, other) = (email(all_day, "ana@held.example", "").await.unwrap(), email(projects, "bo@held.example", "").await.unwrap());
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let status = |id: Uuid| sqlx::query_scalar::<_, String>("select status from email_messages where id = $1").bind(id).fetch_one(&db);
 
         super::tick(&state).await.unwrap();
@@ -1328,7 +1280,7 @@ mod tests {
         email(capped, 0, "sent").await.unwrap();
         let held = [email(capped, 1, "approved").await.unwrap(), email(capped, 2, "approved").await.unwrap(), email(capped, 3, "approved").await.unwrap()];
         let other = email(open, 4, "approved").await.unwrap();
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let statuses = |ids: Vec<Uuid>| {
             sqlx::query_scalar::<_, String>("select status from email_messages where id = any($1) order by created_at").bind(ids).fetch_all(&db)
         };
@@ -1399,7 +1351,7 @@ mod tests {
         };
         let waiting = [email(stuck, 0, "initial").await.unwrap(), email(stuck, 1, "follow_up").await.unwrap()];
         let other = email(open, 2, "initial").await.unwrap();
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let status = |id: Uuid| sqlx::query_scalar::<_, String>("select status from email_messages where id = $1").bind(id).fetch_one(&db);
 
         super::tick(&state).await.unwrap();
@@ -1457,14 +1409,14 @@ mod tests {
             .fetch_one(&db)
         };
         let (first, reply) = (email("initial").await.unwrap(), email("manual_reply").await.unwrap());
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let status = |id: Uuid| sqlx::query_scalar::<_, String>("select status from email_messages where id = $1").bind(id).fetch_one(&db);
 
         super::tick(&state).await.unwrap();
         assert_eq!((status(first).await.unwrap(), status(reply).await.unwrap()), ("approved".into(), "cancelled".into()), "the reply still went");
         let now = chrono::Utc::now();
         let cap = crate::monthly_cap::status(&db, project, now).await.unwrap();
-        assert_eq!((cap.spent_this_month_micros, cap.reached, cap.resumes_at), (5_000_000, true, Some(crate::autopilot::next_month(now))));
+        assert_eq!((cap.spent_this_month_micros, cap.reached, cap.resumes_at), (5_000_000, true, Some(crate::monthly_cap::next_month(now))));
 
         sqlx::query("update project_settings set monthly_cap_micros = 10000000").execute(&db).await.unwrap();
         super::tick(&state).await.unwrap();
@@ -1831,17 +1783,6 @@ mod tests {
         }
         let follow_up = queued("follow_up").await.unwrap();
         assert!(pick_mailbox(&db, org, &follow_up, None, None).await.unwrap().is_none());
-
-        // Held by Deliverability, the thread waits for it even with another mailbox free, replies included.
-        sqlx::query("update mailboxes set status = 'paused', health_held_at = now() where id = $1").bind(mailbox).execute(&db).await.unwrap();
-        sqlx::query("insert into mailboxes (org_id, email, smtp_host, smtp_username, smtp_password_enc) values ($1, 'free@example.test', 'smtp.example.test', 'free', 'x')")
-            .bind(org)
-            .execute(&db)
-            .await
-            .unwrap();
-        for kind in ["follow_up", "manual_reply"] {
-            assert!(pick_mailbox(&db, org, &queued(kind).await.unwrap(), None, None).await.unwrap().is_none(), "{kind}");
-        }
     }
 
     // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.

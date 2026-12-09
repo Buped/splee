@@ -198,14 +198,6 @@ pub async fn latest(db: &PgPool, project_id: Uuid) -> sqlx::Result<Option<Saved>
     .await
 }
 
-/// The project's latest playbook that was written, even while a newer one is being written or failed.
-pub async fn written(db: &PgPool, project_id: Uuid) -> sqlx::Result<Option<Value>> {
-    sqlx::query_scalar("select playbook from playbooks where project_id = $1 and playbook is not null order by created_at desc limit 1")
-        .bind(project_id)
-        .fetch_optional(db)
-        .await
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Question {
     pub question: String,
@@ -358,7 +350,7 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        crate::deals::ensure_stages(&db, org).await.unwrap();
+        sqlx::query("insert into deal_stages (org_id, name, kind, position) values ($1, 'Proposal', 'open', 0)").bind(org).execute(&db).await.unwrap();
         let stage: Uuid = sqlx::query_scalar("select id from deal_stages where org_id = $1 and name = 'Proposal'").bind(org).fetch_one(&db).await.unwrap();
         for (company, outcome, reason, competitor, lesson) in
             [("Lumenfold", "won", "proof", "Gong", "A trial on their own calls won it."), ("Orbitly", "lost", "price", "", "We never met the CFO.")]
@@ -425,7 +417,7 @@ mod tests {
         let run = request(&db, project, org).await.unwrap();
         assert_eq!(latest(&db, project).await.unwrap().unwrap().status, "writing");
         let started = sqlx::query_as::<_, AgentRun>("update agent_runs set status = 'running' where id = $1 returning *").bind(run).fetch_one(&db).await.unwrap();
-        let ctx = Ctx { state: crate::autopilot::tests::state(db.clone()), run: started, step: AtomicI32::new(0) };
+        let ctx = Ctx { state: crate::state::tests::state(db.clone()), run: started, step: AtomicI32::new(0) };
         super::super::fake::answer_with(run, |_| {
             json!({ "summary": "We win with HubSpot teams.", "fit": ["HubSpot", " ", "5 to 20 reps", "Hiring AEs", "German calls", "Fifth"], "avoid": [],
                     "pitch": "Fieldnote logs every call.", "discovery": [{ "question": "Who logs your calls today?", "why": "Finds the pain" }],

@@ -78,7 +78,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let page = |token: &'static str| super::show(State(state.clone()), Path(token.to_string()));
         assert_eq!(page("anna").await.unwrap().0["language"], "fr");
         // Never emailed, or emailed before emails had a language: English.

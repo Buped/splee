@@ -15,8 +15,7 @@ use super::leads::{LEAD_ROW_SELECT, LeadRow};
 use super::{util_input, util_scope};
 use crate::agent::{self, kind};
 use crate::auth::Auth;
-use crate::error::{AppError, AppResult};
-use crate::hooks;
+use crate::error::AppResult;
 use crate::models::{Lead, LinkedinMessage};
 use crate::state::AppState;
 
@@ -26,7 +25,6 @@ pub fn router() -> Router<AppState> {
         .route("/leads/{id}/linkedin", post(generate))
         .route("/leads/{id}/linkedin/replied", post(replied))
         .route("/linkedin/{id}", patch(update))
-        .route("/unipile/{token}", post(unipile_event))
 }
 
 /// Days from sending a step to the next one coming due: a connect note leaves time to accept, a message time to answer.
@@ -95,9 +93,6 @@ struct UpdateBody {
 async fn update(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>, Json(body): Json<UpdateBody>) -> AppResult<Json<LinkedinMessage>> {
     let message: LinkedinMessage = util_scope::load(&state.db, "linkedin_messages", id, auth.org_id).await?;
     util_input::one_of("status", &body.status, &["todo", "done", "skipped"])?;
-    if message.sent_via == "unipile" {
-        return Err(AppError::BadRequest("Splee already sent this on LinkedIn".into()));
-    }
     Ok(Json(mark(&state.db, &message, &body.status, body.body).await?))
 }
 
@@ -141,8 +136,7 @@ pub async fn mark(db: &PgPool, message: &LinkedinMessage, status: &str, body: Op
 
 async fn replied(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<Value>> {
     let lead: Lead = util_scope::load(&state.db, "leads", id, auth.org_id).await?;
-    let updated = stop_for_reply(&state.db, &lead, "They replied on LinkedIn").await?;
-    hooks::team_set_status(&state, &lead.status, &updated).await;
+    stop_for_reply(&state.db, &lead, "They replied on LinkedIn").await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -162,20 +156,6 @@ pub async fn stop_for_reply(db: &PgPool, lead: &Lead, why: &str) -> sqlx::Result
     tx.commit().await?;
     let owner = crate::ownership::claim(db, lead.id).await;
     Ok(Lead { owner_id: updated.owner_id.or(owner), ..updated })
-}
-
-/// Unipile's posts for the project's LinkedIn account. The token in the URL picks the project, like a booking webhook.
-pub(super) async fn unipile_event(State(state): State<AppState>, Path(token): Path<String>, Json(body): Json<Value>) -> AppResult<Json<Value>> {
-    let (project_id, account): (Uuid, String) =
-        sqlx::query_as("select project_id, unipile_account_id from project_settings where unipile_webhook_token = $1 and unipile_token_enc <> ''")
-            .bind(&token)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or(AppError::NotFound)?;
-    if let Some((lead, text)) = crate::unipile::on_event(&state.db, project_id, &account, &body).await? {
-        hooks::announce_linkedin_reply(&state, &lead, &text);
-    }
-    Ok(Json(json!({ "ok": true })))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Download, MailSearch, Search, Trash2, Upload, Users, X } from "lucide-react";
 import useSWR from "swr";
 import { toast } from "sonner";
@@ -13,10 +13,7 @@ import type { EmailSearchProgress, LeadRow, LeadStatus, Paginated, SegmentWithSt
 import { cn, plural, timeAgo } from "@/lib/utils";
 import { fetcher } from "@/hooks/use-me";
 import { EmailSearchBadge, EmailSearchStrip } from "./email-search";
-import { HiringBadge } from "./hiring";
 import { LeadModal } from "./lead-modal";
-import { memberName, OwnerFilterSelect, OwnerMenu, useMembers, useOwnerFilter } from "./owner-menu";
-import { ScoreButton, ScoreFilter, ScoreHeader, ScoreReasons } from "./score";
 import { SearchField } from "./search-field";
 import { ListSkeleton, LoadError, Pager, PER_PAGE, Td, Th, toastError, Tr, useDebounced, useLastPageGuard } from "./states";
 import { LEAD_STATUS, LeadStatusBadge } from "./status";
@@ -24,16 +21,13 @@ import { LEAD_STATUS, LeadStatusBadge } from "./status";
 /** Leads table with filters. Pass `segmentId` to pin it to one campaign (hides the campaign filter). */
 // Columns that only show once there is room for them.
 const COMPANY = "hidden sm:table-cell";
-// A phone shows the status under the score instead, so the name keeps room for its Hiring badge.
 const STATUS = COMPANY;
 const CONTACTED = "hidden md:table-cell";
-// Below md the owner shows under the name instead.
-const OWNER = "hidden md:table-cell";
 // The modal has it below lg, where the names need the room.
 const LANGUAGE = "hidden lg:table-cell";
-// The email waits for 2xl as well. Next to the owner at 1280px it showed a few letters and wrapped longer names.
+// The email waits for 2xl, where there is room for it beside the language.
 const WIDE = "hidden 2xl:table-cell";
-// The campaign waits for 2xl, since at 1280px its name was cut to a few letters and its width wrapped the Hiring roles.
+// The campaign waits for 2xl, since at 1280px its name was cut to a few letters.
 const CAMPAIGN = "hidden 2xl:table-cell";
 // The text columns split whatever width the status and date leave, by their percentages, so they only cut text off
 // when the screen is short of room. max-w-0 keeps long text from widening the table. Status and date are 1% wide so
@@ -45,22 +39,16 @@ export function LeadsView({ projectId, segmentId }: { projectId: string; segment
   const [segment, setSegment] = useState("");
   const [status, setStatus] = useState("");
   const [email, setEmail] = useState("");
-  const [minScore, setMinScore] = useState("");
   const [language, setLanguage] = useState("");
-  // "score" or the newest first.
-  const [sort, setSort] = useState("");
   const [page, setPage] = useState(1);
   const [openLead, setOpenLead] = useState<string | null>(null);
-  // The lead whose score reasons show under its row.
-  const [whyLead, setWhyLead] = useState<string | null>(null);
   // The leads ticked on this page. Changing a filter or the page clears it, so nothing off-screen is ever acted on.
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const query = useDebounced(q);
-  const [owner, setOwner] = useOwnerFilter("leads");
 
   // Archived campaigns still filter the list, since their leads stay. Moving leads into one isn't offered.
   const { data: segments } = useSWR<SegmentWithStats[]>(`/projects/${projectId}/segments?archived=true`, fetcher);
-  const filters = { segment_id: segmentId ?? segment, status, q: query, email, min_score: minScore, language, sort, owner: owner === "everyone" ? "" : owner };
+  const filters = { segment_id: segmentId ?? segment, status, q: query, email, language };
   const key = `/projects/${projectId}/leads${qs({ ...filters, page, per_page: PER_PAGE })}`;
   const { data, error, mutate } = useSWR<Paginated<LeadRow>>(key, fetcher, { keepPreviousData: true });
 
@@ -91,7 +79,7 @@ export function LeadsView({ projectId, segmentId }: { projectId: string; segment
   const findAll = async () => {
     setFinding(true);
     try {
-      const body = { all: true, segment_id: filters.segment_id || null, status, q: query, owner: filters.owner, language };
+      const body = { all: true, segment_id: filters.segment_id || null, status, q: query, language };
       queued((await api<{ queued: number }>(`/projects/${projectId}/leads/find-emails`, { method: "POST", body })).queued);
     } catch (e) {
       toastError(e);
@@ -104,15 +92,7 @@ export function LeadsView({ projectId, segmentId }: { projectId: string; segment
     setPicked(new Set());
   };
   useLastPageGuard(data?.total, page, turnPage);
-  const filtered = !!(query || segment || status || email || minScore || language || owner !== "everyone");
-  const assign = async (leadId: string, ownerId: string | null) => {
-    try {
-      await api(`/leads/${leadId}/owner`, { method: "PUT", body: { owner_id: ownerId } });
-      await mutate();
-    } catch (e) {
-      toastError(e);
-    }
-  };
+  const filtered = !!(query || segment || status || email || language);
 
   const setFilter = <T,>(set: (v: T) => void) => (value: T) => {
     set(value);
@@ -172,7 +152,6 @@ export function LeadsView({ projectId, segmentId }: { projectId: string; segment
             </Select>
           )}
           <div className="flex flex-auto flex-wrap gap-2">
-            <OwnerFilterSelect value={owner} onChange={setFilter(setOwner)} className="flex-auto" />
             <Select value={status} onChange={filter(setStatus)} className="h-9 w-auto flex-auto" aria-label="Status">
               <option value="">Any status</option>
               {Object.entries(LEAD_STATUS).map(([value, s]) => (
@@ -185,7 +164,6 @@ export function LeadsView({ projectId, segmentId }: { projectId: string; segment
               <option value="">Any email</option>
               <option value="missing">No email</option>
             </Select>
-            <ScoreFilter value={minScore} onChange={setFilter(setMinScore)} className="h-9 w-auto flex-auto" />
             <Select value={language} onChange={filter(setLanguage)} className="h-9 w-auto flex-auto" aria-label="Language">
               <option value="">Any language</option>
               {LANGUAGES.map((l) => (
@@ -255,19 +233,14 @@ export function LeadsView({ projectId, segmentId }: { projectId: string; segment
                   <Th className={COMPANY}>Company</Th>
                   <Th className={WIDE}>Email</Th>
                   {!segmentId && <Th className={CAMPAIGN}>Campaign</Th>}
-                  <Th className="w-[1%] max-sm:px-2">
-                    <ScoreHeader sorted={sort === "score"} onSort={() => setFilter(setSort)(sort ? "" : "score")} />
-                  </Th>
                   <Th className={cn(STATUS, "w-[1%]")}>Status</Th>
-                  <Th className={cn(OWNER, "w-[1%]")}>Owner</Th>
                   <Th className={cn(LANGUAGE, "w-[1%]")}>Language</Th>
                   <Th className={cn(CONTACTED, "w-[1%] text-right whitespace-nowrap")}>Last contacted</Th>
                 </tr>
               </thead>
               <tbody>
                 {data.items.map((l) => (
-                  <Fragment key={l.id}>
-                    <Tr onClick={() => setOpenLead(l.id)} className={cn(whyLead === l.id && "bg-accent/60")}>
+                    <Tr key={l.id} onClick={() => setOpenLead(l.id)}>
                       {/* The whole cell ignores row clicks, so a near miss on the box doesn't open the lead. */}
                       <Td className="pr-0" onClick={(e) => e.stopPropagation()}>
                         <input
@@ -286,50 +259,27 @@ export function LeadsView({ projectId, segmentId }: { projectId: string; segment
                         {l.company_name && <p className="truncate text-xs text-muted-foreground sm:hidden">{l.company_name}</p>}
                         {/* The email column, where the result sits on wide screens, is hidden below 2xl. */}
                         <EmailSearchBadge lead={l} className="mt-1 2xl:hidden" />
-                        {/* The company column, where the badge sits from sm up, is hidden on phones. */}
-                        <HiringBadge roles={l.hiring} className="mt-1 sm:hidden" />
-                        {l.owner_name && <p className="truncate text-xs text-muted-foreground md:hidden">Owner: {l.owner_name}</p>}
+                        {/* The status column is hidden on phones, so the status goes under the name there. */}
+                        <div className="mt-1 sm:hidden">
+                          <LeadStatusBadge status={l.status} />
+                        </div>
                       </Td>
                       <Td className={cn(COMPANY, FILL, "w-[30%]")}>
                         <p className="truncate">{l.company_name}</p>
-                        <HiringBadge roles={l.hiring} className="mt-1" />
                       </Td>
                       <Td className={cn(WIDE, FILL, "w-[25%] text-muted-foreground")}>
                         {(l.email || !l.email_search) && <p className="truncate">{l.email ?? "—"}</p>}
                         <EmailSearchBadge lead={l} className={l.email ? "mt-1" : undefined} />
                       </Td>
                       {!segmentId && <Td className={cn(CAMPAIGN, FILL, "w-[20%] truncate text-muted-foreground")}>{l.segment_name ?? "—"}</Td>}
-                      <Td className="max-sm:px-2">
-                        <ScoreButton item={l} open={whyLead === l.id} onToggle={() => setWhyLead(whyLead === l.id ? null : l.id)} />
-                        <div className="mt-1 sm:hidden">
-                          <LeadStatusBadge status={l.status} />
-                        </div>
-                      </Td>
                       <Td className={STATUS}>
                         <LeadStatusBadge status={l.status} />
-                      </Td>
-                      <Td className={OWNER} onClick={(e) => e.stopPropagation()}>
-                        <OwnerMenu
-                          ownerId={l.owner_id}
-                          ownerName={l.owner_name}
-                          onPick={(id) => assign(l.id, id)}
-                          className="-ml-1.5 max-w-36 border-transparent bg-transparent"
-                        />
                       </Td>
                       <Td className={cn(LANGUAGE, "whitespace-nowrap text-muted-foreground")} title={LANGUAGE_SOURCES[l.effective_language_source]}>
                         {languageName(l.effective_language)}
                       </Td>
                       <Td className={cn(CONTACTED, "text-right whitespace-nowrap text-muted-foreground")}>{l.last_contacted_at ? timeAgo(l.last_contacted_at) : "—"}</Td>
                     </Tr>
-                    {whyLead === l.id && (
-                      // Spans every column, hidden ones included, so it's the table's full width at any size.
-                      <tr className="bg-accent/60">
-                        <td colSpan={10} className="px-4 pt-1 pb-3">
-                          <ScoreReasons item={l} />
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
                 ))}
               </tbody>
             </table>
@@ -399,11 +349,6 @@ function PickedBar({
     if (value === "") return;
     run("status", { status: value }, `Set ${count} to ${LEAD_STATUS[value as LeadStatus].label}`);
   };
-  const members = useMembers();
-  const assign = (ownerId: string | null) => {
-    const member = members?.find((m) => m.user_id === ownerId);
-    run("assign", { owner_id: ownerId }, member ? `Assigned ${count} to ${memberName(member)}` : `Unassigned ${count}`);
-  };
 
   return (
     <div className="flex flex-wrap items-center gap-2 border-b border-border p-3">
@@ -416,7 +361,6 @@ function PickedBar({
       <Button variant="outline" size="sm" onClick={findEmails} disabled={busy} className="h-9">
         <MailSearch className="size-3.5" /> Find emails
       </Button>
-      <OwnerMenu look="bulk" ownerId={null} onPick={assign} disabled={busy} className="max-sm:flex-auto" />
       <Button variant="outline" size="sm" onClick={() => setConfirming(true)} disabled={busy} className="h-9 text-danger">
         <Trash2 className="size-3.5" /> Delete
       </Button>
@@ -447,7 +391,7 @@ function PickedBar({
         ))}
       </Select>
       <Modal open={confirming} onClose={() => setConfirming(false)} title={`Delete ${count}?`} className="max-w-md">
-        <p className="text-sm text-muted-foreground">Their emails, notes and webhook history go too. You can&apos;t undo this.</p>
+        <p className="text-sm text-muted-foreground">Their emails and notes go too. You can&apos;t undo this.</p>
         <div className="mt-5 flex justify-end gap-2">
           <Button variant="ghost" onClick={() => setConfirming(false)}>
             Cancel

@@ -1,7 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import Link from "next/link";
+import { useState } from "react";
 import useSWR from "swr";
 import { toast } from "sonner";
 import { Pause, Pencil, Play, Plug, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
@@ -9,7 +8,6 @@ import { PageBody, PageHeader } from "@/components/app/page-header";
 import { DnsBadge } from "@/components/app/settings/dns-badge";
 import { LoadError, SectionsSkeleton } from "@/components/app/settings/layout";
 import { MailboxForm } from "@/components/app/settings/mailbox-form";
-import { ProviderLogo } from "@/components/app/settings/provider-logo";
 import { useAction } from "@/components/app/settings/use-action";
 import { Button } from "@/components/ui/button";
 import { Address, Badge, Card, EmptyState, Message, Modal, type BadgeTone } from "@/components/ui/misc";
@@ -17,8 +15,8 @@ import { fetcher, useMe } from "@/hooks/use-me";
 import { useOrigin } from "@/hooks/use-origin";
 import { api } from "@/lib/api";
 import { Switch } from "@/components/ui/form";
-import type { Mailbox, MailboxInput, MailboxStats, SignInProvider, WarmupHealth } from "@/lib/types";
-import { SIGN_IN_LABEL, bouncing, heldForWarmup, landingInSpam, todayLimit, warmupStatus, wholePercent } from "@/lib/mailbox";
+import type { Mailbox, MailboxInput, MailboxStats, WarmupHealth } from "@/lib/types";
+import { bouncing, heldForWarmup, landingInSpam, todayLimit, warmupStatus, wholePercent } from "@/lib/mailbox";
 import { dateTime, isPast, num, timeAgo } from "@/lib/utils";
 
 const STATUS: Record<Mailbox["status"], { tone: BadgeTone; label: string }> = {
@@ -44,7 +42,7 @@ const isLoopback = (url: string) => {
   }
 };
 
-/** Unsubscribe and invite links in emails use the backend's PUBLIC_URL. Left on its localhost default on a server, nobody can open them. */
+/** Unsubscribe links in emails use the backend's PUBLIC_URL. Left on its localhost default on a server, nobody can open them. */
 function PublicUrlWarning() {
   const { me } = useMe();
   // Empty on the server, so the warning only renders in the browser, where the address is known.
@@ -52,7 +50,7 @@ function PublicUrlWarning() {
   if (!me || !here || !isLoopback(me.public_url) || isLoopback(here)) return null;
   return (
     <p className="mb-4 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-800">
-      Unsubscribe and invite links in your emails go to <span className="font-medium">{me.public_url}</span>, which only works on the
+      Unsubscribe links in your emails go to <span className="font-medium">{me.public_url}</span>, which only works on the
       server itself. Set <code className="font-mono text-xs">PUBLIC_URL={here}</code> in the backend&apos;s environment and restart it
       before you send.
     </p>
@@ -67,26 +65,6 @@ export default function MailboxesPage() {
   const { data: warmup, mutate: mutateWarmup } = useSWR<WarmupHealth[]>("/mailboxes/warmup", fetcher, { refreshInterval: 60_000 });
   const { pending, busy, run } = useAction();
   const [editing, setEditing] = useState<Mailbox | "new" | null>(null);
-  const { me } = useMe();
-  const signIn = me?.mailbox_sign_in ?? [];
-
-  // The sign-in callback comes back here with the mailbox it saved, or why it couldn't.
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const connected = params.get("connected");
-    const failed = params.get("mailbox_error");
-    if (!connected && !failed) return;
-    // Cleared first, so a reload or React's second dev run doesn't test it twice.
-    window.history.replaceState(null, "", window.location.pathname);
-    if (failed) toast.error(failed);
-    if (connected) testAdded(connected).then(() => Promise.all([mutate(), mutateWarmup()]));
-  }, [mutate, mutateWarmup]);
-
-  const startSignIn = (provider: SignInProvider, email?: string) =>
-    run(`signin:${provider}:${email ?? ""}`, async () => {
-      const { url } = await api<{ url: string }>(`/mailboxes/oauth/${provider}`, { body: { email } });
-      window.location.assign(url);
-    });
 
   const replace = (updated: Mailbox) => mutate((list) => list?.map((m) => (m.id === updated.id ? updated : m)), { revalidate: false });
 
@@ -139,16 +117,9 @@ export default function MailboxesPage() {
 
   // On phones the buttons wrap into rows they fill, instead of leaving one short button alone at the start of a row.
   const connect = (
-    <>
-      {signIn.map((p) => (
-        <Button key={p} variant="outline" className="max-sm:flex-1" onClick={() => startSignIn(p)} loading={pending === `signin:${p}:`}>
-          <ProviderLogo provider={p} /> Connect {SIGN_IN_LABEL[p]}
-        </Button>
-      ))}
-      <Button className="max-sm:flex-1" onClick={() => setEditing("new")}>
-        <Plus className="size-4" /> {signIn.length > 0 ? "Connect with SMTP" : "Connect mailbox"}
-      </Button>
-    </>
+    <Button className="max-sm:flex-1" onClick={() => setEditing("new")}>
+      <Plus className="size-4" /> Connect mailbox
+    </Button>
   );
 
   return (
@@ -158,15 +129,7 @@ export default function MailboxesPage() {
         description={
           <>
             Splee sends from your own mailboxes. Use a secondary domain (like try-yourbrand.com) so cold outreach can&apos;t hurt your main domain&apos;s
-            reputation. Splee can{" "}
-            <Link href="/app/sending-domains" className="font-medium text-foreground underline-offset-4 hover:underline">
-              buy and set one up
-            </Link>{" "}
-            for you, and{" "}
-            <Link href="/app/deliverability" className="font-medium text-foreground underline-offset-4 hover:underline">
-              Deliverability
-            </Link>{" "}
-            shows whether any of them is landing in trouble.
+            reputation.
           </>
         }
         actions={data && data.length > 0 && connect}
@@ -197,17 +160,11 @@ export default function MailboxesPage() {
                       <p className="min-w-0 font-medium">
                         <Address email={m.email} />
                       </p>
-                      {m.needs_reconnect ? (
-                        <Badge tone="red">Signed out</Badge>
-                      ) : isHeld(m) ? (
-                        <Badge tone="red">Held</Badge>
-                      ) : (
-                        <Badge tone={STATUS[m.status].tone}>{STATUS[m.status].label}</Badge>
-                      )}
+                      <Badge tone={STATUS[m.status].tone}>{STATUS[m.status].label}</Badge>
                     </div>
                     <p className="mt-0.5 text-sm text-muted-foreground">
                       {m.from_name && `${m.from_name} · `}
-                      {m.provider === "password" ? m.smtp_host : `${SIGN_IN_LABEL[m.provider]} sign-in`} ·{" "}
+                      {m.smtp_host} ·{" "}
                       {todayLimit(m) < m.daily_limit ? `${todayLimit(m)} today, ramping up to ${m.daily_limit}/day` : `up to ${m.daily_limit}/day`}
                     </p>
                   </div>
@@ -275,40 +232,12 @@ export default function MailboxesPage() {
 
                 <Health stats={stats?.find((s) => s.mailbox_id === m.id)} />
 
-                {isHeld(m) && (
-                  <div className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-xs text-pretty text-red-800">
-                    <p>{m.last_error}</p>
-                    <p className="mt-1">
-                      <Link href="/app/deliverability" className="font-medium underline underline-offset-2">
-                        See what to do on the Deliverability page
-                      </Link>
-                    </p>
-                  </div>
-                )}
-                {/* A signed-out mailbox's error only says what the box below it does. A paused one keeps why it was paused. */}
-                {m.last_error && !isHeld(m) && !(m.needs_reconnect && m.status === "error") && (
+                {m.last_error && (
                   <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 font-mono text-xs wrap-anywhere text-red-700">
                     <Message text={m.last_error} />
                   </p>
                 )}
-                {m.provider !== "password" && m.needs_reconnect ? (
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
-                    <p className="min-w-0 flex-1 basis-64 text-pretty">
-                      {SIGN_IN_LABEL[m.provider]} signed Splee out of this mailbox. Sign in again as {m.email} to send and read replies.
-                    </p>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="max-sm:grow"
-                      onClick={() => startSignIn(m.provider as SignInProvider, m.email)}
-                      loading={pending === `signin:${m.provider}:${m.email}`}
-                    >
-                      <ProviderLogo provider={m.provider} /> Reconnect
-                    </Button>
-                  </div>
-                ) : (
-                  m.status === "error" && <p className="mt-2 text-xs text-muted-foreground">{nextStep(m)}</p>
-                )}
+                {m.status === "error" && <p className="mt-2 text-xs text-muted-foreground">{nextStep(m)}</p>}
               </Card>
             ))}
           </div>
@@ -333,9 +262,6 @@ export default function MailboxesPage() {
     </>
   );
 }
-
-/** Paused by the Deliverability check, not by someone. */
-const isHeld = (m: Mailbox) => m.status === "paused" && m.health_held_at !== null;
 
 /** What happens next to a stopped mailbox. The sender tests an unreachable server or a used-up daily limit again itself. */
 function nextStep(m: Mailbox): string {

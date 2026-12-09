@@ -54,8 +54,6 @@ pub struct RowError {
 
 pub struct Outcome {
     pub imported: i64,
-    /// The new leads, in no particular order.
-    pub ids: Vec<Uuid>,
     pub skipped: i64,
     pub errors: Vec<RowError>,
 }
@@ -221,12 +219,18 @@ pub async fn insert<'c>(
     .await?;
     tx.commit().await?;
     let imported = ids.len() as i64;
-    Ok(Outcome { imported, ids, skipped: total - imported, errors })
+    Ok(Outcome { imported, skipped: total - imported, errors })
 }
 
 /// A LinkedIn profile's public id, lowercased, which tells two links to the same person apart from others.
 pub(super) fn profile_key(url: &str) -> Option<String> {
-    crate::unipile::profile_id(url).map(str::to_lowercase)
+    profile_id(url).map(str::to_lowercase)
+}
+
+/// The public id in a profile URL, like sam-lee in https://www.linkedin.com/in/sam-lee/.
+pub fn profile_id(url: &str) -> Option<&str> {
+    let id = url.split_once("linkedin.com/in/")?.1.split(['/', '?', '#']).next()?;
+    (!id.is_empty()).then_some(id)
 }
 
 /// An ISO 3166-1 alpha-2 code like "GB", or "" for anything else, such as a country's full name, so imported leads

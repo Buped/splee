@@ -378,8 +378,8 @@ mod tests {
         assert!(grid_page(&db, project, &filter("maybe"), &page).await.is_err());
 
         // Renaming keeps the answers, changing the wording drops them.
-        let auth = |org_id| Auth { user_id: Uuid::nil(), org_id, role: "owner".into(), token_hash: String::new() };
-        let state = crate::autopilot::tests::state(db.clone());
+        let auth = |org_id| Auth { user_id: Uuid::nil(), org_id };
+        let state = crate::state::tests::state(db.clone());
         let edit = |label: Option<&str>, question: Option<&str>| QuestionBody { label: label.map(Into::into), question: question.map(Into::into), answer_type: None, use_in_emails: Some(true) };
         let other_org: Uuid = sqlx::query_scalar("insert into organizations (name) values ('Other') returning id").fetch_one(&db).await.unwrap();
         assert!(update_question(State(state.clone()), auth(other_org), Path(hospitals.id), Json(edit(Some("Mine"), None))).await.is_err());

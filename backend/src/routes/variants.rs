@@ -150,11 +150,11 @@ mod tests {
     use crate::config::Config;
 
     fn state(db: PgPool) -> AppState {
-        AppState { db, cfg: Arc::new(Config::test()), events: tokio::sync::broadcast::channel(16).0, rate_limits: Default::default() }
+        AppState { db, cfg: Arc::new(Config::test()), events: tokio::sync::broadcast::channel(16).0 }
     }
 
     fn owner(org_id: Uuid) -> Auth {
-        Auth { user_id: Uuid::new_v4(), org_id, role: "owner".into(), token_hash: String::new() }
+        Auth { user_id: Uuid::new_v4(), org_id }
     }
 
     async fn org_of(db: &PgPool, c: &Campaign) -> Uuid {

@@ -421,7 +421,7 @@ async fn deliver(
         Ok(t) => t,
         Err(e) => {
             failed(&state.db, id, &e.to_string()).await?;
-            return Ok(sender::stop_mailbox(&state.db, from, &e.to_string(), sender::recheck_after_setup(&e)).await?);
+            return Ok(sender::stop_mailbox(&state.db, from, &e.to_string(), None).await?);
         }
     };
     match smtp::send(&transport, message).await {
@@ -463,10 +463,6 @@ pub async fn received(db: &sqlx::PgPool, mb: &Mailbox, raw: &[u8]) -> sqlx::Resu
     .bind(mb.id)
     .fetch_optional(db)
     .await?;
-    // Its Received headers name the server the sending mailbox's mail goes out from, for the IP blocklist checks.
-    if let Some(r) = &found {
-        crate::deliverability::note_received_ip(db, r.from_mailbox_id, raw).await?;
-    }
     Ok(found)
 }
 

@@ -4,7 +4,7 @@ use anyhow::Context;
 use lettre::message::header::{ContentType, HeaderName, HeaderValue};
 use lettre::message::Mailbox as Address;
 use lettre::message::{Attachment, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::crypto;
@@ -21,11 +21,8 @@ pub async fn transport(state: &AppState, mb: &Mailbox) -> anyhow::Result<Transpo
         _ => Transport::builder_dangerous(host),
     };
     let mut builder = builder.port(u16::try_from(mb.smtp_port).context("invalid SMTP port")?).timeout(Some(Duration::from_secs(30)));
-    if mb.provider != "password" {
-        let token = super::oauth::access_token(state, mb).await?;
-        builder = builder.credentials(Credentials::new(mb.email.clone(), token)).authentication(vec![Mechanism::Xoauth2]);
     // An empty username means the server accepts mail without login (local relays, test servers).
-    } else if !mb.smtp_username.trim().is_empty() {
+    if !mb.smtp_username.trim().is_empty() {
         let password = crypto::decrypt(&state.cfg.app_secret, &mb.smtp_password_enc)?;
         builder = builder.credentials(Credentials::new(mb.smtp_username.trim().to_string(), password));
     }
@@ -92,9 +89,12 @@ pub fn build(mb: &Mailbox, email: &Outgoing) -> anyhow::Result<Message> {
         builder = builder.references(email.references.iter().map(|r| bracket(r)).collect::<Vec<_>>().join(" "));
     }
     if let Some(url) = email.unsubscribe_url {
-        builder = builder
-            .raw_header(HeaderValue::new(HeaderName::new_from_ascii_str("List-Unsubscribe"), format!("<{url}>")))
-            .raw_header(HeaderValue::new(HeaderName::new_from_ascii_str("List-Unsubscribe-Post"), "List-Unsubscribe=One-Click".into()));
+        builder = builder.raw_header(HeaderValue::new(HeaderName::new_from_ascii_str("List-Unsubscribe"), format!("<{url}>")));
+        // One-click (RFC 8058) is only for an https URL that takes a POST; a mailto target has none.
+        if !url.starts_with("mailto:") {
+            builder = builder
+                .raw_header(HeaderValue::new(HeaderName::new_from_ascii_str("List-Unsubscribe-Post"), "List-Unsubscribe=One-Click".into()));
+        }
     }
     if let Some(token) = email.warmup {
         builder = builder.raw_header(HeaderValue::new(HeaderName::new_from_ascii_str(super::warmup::HEADER), token.to_string()));
@@ -120,24 +120,6 @@ pub fn build(mb: &Mailbox, email: &Outgoing) -> anyhow::Result<Message> {
         Some(html) => builder.multipart(MultiPart::alternative_plain_html(email.body.to_string(), html.to_string()))?,
         None => builder.header(ContentType::TEXT_PLAIN).body(email.body.to_string())?,
     })
-}
-
-/// A calendar invite: the text, the event as a text/calendar part that Gmail, Outlook and Apple Mail put in the calendar
-/// (`method` is the iTIP method, REQUEST or CANCEL), and the same event as invite.ics for clients that only show attachments.
-pub fn build_invite(mb: &Mailbox, to_name: &str, to_email: &str, subject: &str, body: &str, ics: &str, method: &str) -> anyhow::Result<Message> {
-    let (from, to) = addresses(mb, to_name, to_email)?;
-    let calendar = ContentType::parse(&format!("text/calendar; charset=utf-8; method={method}"))?;
-    let text = MultiPart::alternative()
-        .singlepart(SinglePart::plain(body.to_string()))
-        .singlepart(SinglePart::builder().header(calendar).body(ics.to_string()));
-    let file = Attachment::new("invite.ics".into()).body(ics.to_string(), ContentType::parse("application/ics")?);
-    let message = Message::builder()
-        .from(from)
-        .to(to)
-        .subject(subject)
-        .message_id(Some(bracket(&super::sender::new_message_id(&mb.email))))
-        .multipart(MultiPart::mixed().multipart(text).singlepart(file))?;
-    Ok(message)
 }
 
 /// The server says this recipient can't get mail: a 550, 551 or 553 that, when it carries an enhanced status code

@@ -1,6 +1,6 @@
 //! Whether a campaign's emails go out now and, if not, the one thing holding them: explee.com's campaign `status`. It reads the
 //! gates mail/sender.rs checks, in the order a person would clear them: the campaign, the project's pause, mailboxes, what's
-//! queued, then the month's cap, autopilot's lead cap, the day's limit, the campaign's own, mailbox room and the sending hours. Replies to leads skip
+//! queued, then the month's cap, the day's limit, the campaign's own, mailbox room and the sending hours. Replies to leads skip
 //! most of these, so they aren't counted here.
 
 use chrono::Duration;
@@ -12,13 +12,13 @@ use uuid::Uuid;
 use crate::error::AppResult;
 use crate::models::{EmailMessage, Mailbox, ProjectSettings, Segment, Ts};
 use crate::mail::SendHours;
-use crate::{agent, autopilot, mail, monthly_cap};
+use crate::{agent, mail, monthly_cap};
 
 #[derive(Serialize, Debug)]
 pub struct SendState {
     pub campaign_id: Uuid,
     /// sending, scheduled, archived, not_started, paused, project_paused, no_mailbox, awaiting_approval, nothing_queued,
-    /// monthly_cap_reached, lead_cap_reached, daily_limit_reached, campaign_limit_reached, mailboxes_full or outside_hours.
+    /// monthly_cap_reached, daily_limit_reached, campaign_limit_reached, mailboxes_full or outside_hours.
     pub state: &'static str,
     /// True for sending and scheduled, when nothing holds the campaign.
     pub sending_now: bool,
@@ -52,7 +52,6 @@ struct Queue {
     queued: i64,
     /// Queued and due now.
     due: i64,
-    follow_ups_due: i64,
     /// The soonest queued email scheduled after now.
     next_scheduled: Option<Ts>,
     drafts: i64,
@@ -104,18 +103,11 @@ struct Facts {
     campaign_limit: Option<i32>,
     /// While the monthly cap is reached, when it resets.
     cap_resumes_at: Option<Ts>,
-    lead_cap_reached: bool,
     window: Window,
 }
 
 /// The campaign of `org_id` with its project's settings.
 pub async fn load(db: &PgPool, org_id: Uuid, segment: &Segment, settings: &ProjectSettings, now: Ts) -> AppResult<SendState> {
-    let (autopilot, lead_cap): (bool, i32) = sqlx::query_as("select autopilot, autopilot_lead_cap from project_settings where project_id = $1")
-        .bind(segment.project_id)
-        .fetch_one(db)
-        .await?;
-    let lead_cap_reached =
-        autopilot && autopilot::contacted_since(db, segment.project_id, autopilot::month_start(now)).await? >= i64::from(lead_cap);
     let tz = settings.timezone.parse().unwrap_or(Tz::UTC);
     let mut window = Window {
         tz,
@@ -124,14 +116,12 @@ pub async fn load(db: &PgPool, org_id: Uuid, segment: &Segment, settings: &Proje
     };
     let mut closed = (Vec::new(), Vec::new());
     if settings.lead_time_zone {
-        (window.lead_zones, closed) = lead_zones(db, segment.id, &window, lead_cap_reached, now).await?;
+        (window.lead_zones, closed) = lead_zones(db, segment.id, &window, now).await?;
     }
     let day_start = mail::day_start(window.tz, now);
     let queue: Queue = sqlx::query_as(
         "select count(*) filter (where status in ('approved', 'scheduled')) as queued,
                 count(*) filter (where status in ('approved', 'scheduled') and (scheduled_for is null or scheduled_for <= $2)) as due,
-                count(*) filter (where status in ('approved', 'scheduled') and kind = 'follow_up'
-                                   and (scheduled_for is null or scheduled_for <= $2)) as follow_ups_due,
                 min(scheduled_for) filter (where status in ('approved', 'scheduled') and scheduled_for > $2) as next_scheduled,
                 count(*) filter (where status = 'draft') as drafts,
                 count(*) filter (where status = 'sent' and sent_at >= $3) as sent
@@ -165,7 +155,6 @@ pub async fn load(db: &PgPool, org_id: Uuid, segment: &Segment, settings: &Proje
             mail::sender::mailboxes_with_room(db, org_id, false).await?,
             segment.mailbox_ids.as_deref().or(settings.mailbox_ids.as_deref()),
             segment.id,
-            lead_cap_reached,
             &closed,
             now,
         )
@@ -176,7 +165,6 @@ pub async fn load(db: &PgPool, org_id: Uuid, segment: &Segment, settings: &Proje
         daily_email_limit: settings.daily_email_limit,
         campaign_limit: segment.daily_limit,
         cap_resumes_at: monthly_cap::status(db, segment.project_id, now).await?.resumes_at,
-        lead_cap_reached,
         window,
     };
     Ok(decide(&facts, now))
@@ -187,18 +175,16 @@ type Pairs = (Vec<String>, Vec<String>);
 
 /// Each time zone the campaign's queued emails go out in, the leads' own or else the project's, with the soonest any of them is
 /// due there, and the leads whose window is closed at `now`, which the sender leaves out. Leads are grouped by what their zone
-/// depends on, as the sender does. Past autopilot's lead cap only follow-ups can go, so only they count.
-async fn lead_zones(db: &PgPool, segment_id: Uuid, project: &Window, follow_ups_only: bool, now: Ts) -> AppResult<(Vec<(Tz, Ts)>, Pairs)> {
+/// depends on, as the sender does.
+async fn lead_zones(db: &PgPool, segment_id: Uuid, project: &Window, now: Ts) -> AppResult<(Vec<(Tz, Ts)>, Pairs)> {
     let leads: Vec<(String, String, Ts)> = sqlx::query_as(
         "select left(l.phone, 4), l.country_code, min(greatest(coalesce(e.scheduled_for, $2), $2))
          from email_messages e join leads l on l.id = e.lead_id
          where e.segment_id = $1 and e.direction = 'outbound' and e.kind in ('initial', 'follow_up') and e.status in ('approved', 'scheduled')
-           and (not $3 or e.kind = 'follow_up')
          group by 1, 2",
     )
     .bind(segment_id)
     .bind(now)
-    .bind(follow_ups_only)
     .fetch_all(db)
     .await?;
     let (mut zones, mut closed): (Vec<(Tz, Ts)>, Pairs) = Default::default();
@@ -221,13 +207,12 @@ async fn lead_zones(db: &PgPool, segment_id: Uuid, project: &Window, follow_ups_
 const CHECKED: i64 = 50;
 
 /// Whether one of the campaign's due emails has a mailbox to go out from now, as the sender picks it: a first email takes any
-/// mailbox with room, and a follow-up waits for its thread's. Past autopilot's lead cap only follow-ups can go, so only they count.
+/// mailbox with room, and a follow-up waits for its thread's.
 async fn mailbox_ready(
     db: &PgPool,
     rooms: Vec<Mailbox>,
     only: Option<&[Uuid]>,
     segment_id: Uuid,
-    follow_ups_only: bool,
     closed: &Pairs,
     now: Ts,
 ) -> AppResult<bool> {
@@ -238,14 +223,13 @@ async fn mailbox_ready(
     let due: Vec<EmailMessage> = sqlx::query_as(
         "select e.* from email_messages e join leads l on l.id = e.lead_id
          where e.segment_id = $1 and e.direction = 'outbound' and e.kind in ('initial', 'follow_up') and e.status in ('approved', 'scheduled')
-           and (e.scheduled_for is null or e.scheduled_for <= $2) and (not $4 or e.kind = 'follow_up')
-           and (left(l.phone, 4), l.country_code) not in (select * from unnest($5::text[], $6::text[]))
+           and (e.scheduled_for is null or e.scheduled_for <= $2)
+           and (left(l.phone, 4), l.country_code) not in (select * from unnest($4::text[], $5::text[]))
          order by e.kind = 'initial' desc, e.scheduled_for nulls first, e.created_at limit $3",
     )
     .bind(segment_id)
     .bind(now)
     .bind(CHECKED)
-    .bind(follow_ups_only)
     .bind(&closed.0)
     .bind(&closed.1)
     .fetch_all(db)
@@ -297,9 +281,6 @@ fn decide(f: &Facts, now: Ts) -> SendState {
     } else if let Some(resumes) = f.cap_resumes_at {
         let message = "This month's emails reached the project's monthly cap. First emails and follow-ups wait for the 1st or a higher cap";
         ("monthly_cap_reached", message.into(), None, f.window.opens(resumes))
-    } else if f.lead_cap_reached && q.follow_ups_due == 0 {
-        let message = "Autopilot emailed this month's cap of new leads. First emails wait for the 1st or a higher autopilot_lead_cap";
-        ("lead_cap_reached", message.into(), None, f.window.opens(autopilot::next_month(now)))
     } else if f.project_sent >= i64::from(f.daily_email_limit) {
         let message = format!("The project sent its {} for today", count(i64::from(f.daily_email_limit), "email"));
         ("daily_limit_reached", message, None, f.window.opens(f.window.tomorrow(now)))
@@ -380,7 +361,6 @@ mod tests {
             daily_email_limit: 30,
             campaign_limit: None,
             cap_resumes_at: None,
-            lead_cap_reached: false,
             window: Window {
                 tz: chrono_tz::Europe::London,
                 hours: SendHours { days: vec![1, 2, 3, 4, 5], days_off: Vec::new(), start_hour: 9, end_hour: 17 },
@@ -417,12 +397,6 @@ mod tests {
             f.project_sent = 99;
         }), "scheduled");
         assert_eq!(state(&|f| f.cap_resumes_at = Some(Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap())), "monthly_cap_reached");
-        assert_eq!(state(&|f| f.lead_cap_reached = true), "lead_cap_reached");
-        // Follow-ups go to leads already contacted, so autopilot's lead cap doesn't hold them.
-        assert_eq!(state(&|f| {
-            f.lead_cap_reached = true;
-            f.queue.follow_ups_due = 1;
-        }), "sending");
         assert_eq!(state(&|f| f.project_sent = 30), "daily_limit_reached");
         assert_eq!(state(&|f| (f.campaign_limit, f.queue.sent) = (Some(5), 5)), "campaign_limit_reached");
         assert_eq!(state(&|f| (f.campaign_limit, f.queue.sent) = (Some(5), 4)), "sending");

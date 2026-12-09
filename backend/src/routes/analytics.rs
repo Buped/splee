@@ -8,12 +8,10 @@
 //! Open and click rates are by email, out of the emails sent in the range that tracked them, counting opens and clicks
 //! whenever they came. Opens are an estimate: some people block the pixel and Apple Mail opens every email itself.
 
-use std::collections::BTreeMap;
-
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::{Datelike, Duration, NaiveDate, Timelike, Utc};
+use chrono::{Datelike, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
@@ -21,7 +19,7 @@ use uuid::Uuid;
 
 use crate::auth::Auth;
 use crate::error::{AppError, AppResult};
-use crate::models::{Ts, bouncing};
+use crate::models::bouncing;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -68,8 +66,6 @@ pub struct Analytics {
     steps: Vec<StepRow>,
     /// Weekday (1 for Monday to 7 for Sunday) and hour of the emails sent, in the project's time zone. Empty cells are left out.
     heatmap: Vec<SlotRow>,
-    /// Weekday and hour of the calls logged, in each lead's own time zone like calling hours. Empty cells are left out.
-    call_heatmap: Vec<CallSlot>,
     channels: Vec<ChannelRow>,
     /// By the language of the emails leads got, most leads first. A reply counts for the language of the last email before it.
     languages: Vec<LanguageRow>,
@@ -222,17 +218,8 @@ struct SlotRow {
     replies: i64,
 }
 
-#[derive(Serialize)]
-struct CallSlot {
-    weekday: i32,
-    hour: i32,
-    calls: i64,
-    connected: i64,
-}
-
-/// sent is emails, LinkedIn steps, texts, calls made or posts. Null leads or replies are ones Splee doesn't record for the
-/// channel: LinkedIn replies only stop the sequence, posts have no lead, and a call is answered rather than replied to. Only
-/// calls have connect_rate, the share where someone picked up and talked, and meetings, the ones booked on the call.
+/// sent is emails or LinkedIn steps. Null leads or replies are ones Splee doesn't record for the channel: LinkedIn replies
+/// only stop the sequence.
 #[derive(Serialize)]
 struct ChannelRow {
     channel: &'static str,
@@ -240,8 +227,6 @@ struct ChannelRow {
     leads: Option<i64>,
     replies: Option<i64>,
     reply_rate: Option<f64>,
-    connect_rate: Option<f64>,
-    meetings: Option<i64>,
 }
 
 /// The rate is by lead, out of the leads emailed in this language, like the totals'.
@@ -548,8 +533,6 @@ pub async fn analytics(db: &PgPool, id: Uuid, q: &AnalyticsQuery) -> AppResult<A
         leads: Some(totals.contacted),
         replies: Some(email_replies),
         reply_rate: rate(email_replies, totals.contacted),
-        connect_rate: None,
-        meetings: None,
     };
     steps.sort_by_key(|s| s.step);
     heatmap.sort_by_key(|s| (s.weekday, s.hour));
@@ -561,7 +544,6 @@ pub async fn analytics(db: &PgPool, id: Uuid, q: &AnalyticsQuery) -> AppResult<A
         angles: angle_rows(db, id, angles).await?,
         mailboxes: mailbox_rows(db, project.org_id, mailboxes).await?,
         channels: channels(db, id, q, from, to, &project.timezone, email).await?,
-        call_heatmap: call_slots(db, id, q, from, to, &project.timezone).await?,
         from,
         to,
         previous_from,
@@ -749,115 +731,25 @@ async fn angle_rows(db: &PgPool, id: Uuid, rows: Vec<(Uuid, Counts)>) -> sqlx::R
         .collect())
 }
 
-#[derive(FromRow)]
-struct ChannelCounts {
-    linkedin: i64,
-    linkedin_leads: i64,
-    sms: i64,
-    sms_leads: i64,
-    sms_replies: i64,
-    whatsapp: i64,
-    whatsapp_leads: i64,
-    whatsapp_replies: i64,
-    calls: i64,
-    call_leads: i64,
-    connected: i64,
-    call_meetings: i64,
-    posts: i64,
-}
-
-/// `email` from the totals, then LinkedIn steps sent, texts and social posts. A mailbox filter keeps only email, and a
-/// campaign filter drops social posts, which belong to the whole project.
+/// `email` from the totals, then LinkedIn steps sent. A mailbox filter keeps only email.
 async fn channels(db: &PgPool, id: Uuid, q: &AnalyticsQuery, from: NaiveDate, to: NaiveDate, tz: &str, email: ChannelRow) -> sqlx::Result<Vec<ChannelRow>> {
     if q.mailbox_id.is_some() {
         return Ok(vec![email]);
     }
-    let c = sqlx::query_as::<_, ChannelCounts>(
-        "with w as (select $2::date::timestamp at time zone $4 as lo, ($3::date + 1)::timestamp at time zone $4 as hi),
-         linkedin as (
-           select count(*) as linkedin, count(distinct m.lead_id) as linkedin_leads from linkedin_messages m join leads l on l.id = m.lead_id, w
-           where m.project_id = $1 and m.status = 'done' and m.done_at >= w.lo and m.done_at < w.hi and ($5::uuid is null or l.segment_id = $5)
-         ), texts as (
-           select count(*) filter (where t.channel = 'sms') as sms, count(distinct t.lead_id) filter (where t.channel = 'sms') as sms_leads,
-             count(*) filter (where t.channel = 'whatsapp') as whatsapp,
-             count(distinct t.lead_id) filter (where t.channel = 'whatsapp') as whatsapp_leads
-           from text_messages t, w
-           where t.project_id = $1 and t.status in ('sent', 'delivered') and t.sent_at >= w.lo and t.sent_at < w.hi
-             and ($5::uuid is null or t.segment_id = $5)
-         ), first_replies as (
-           -- Like the email row, a lead counts once, for the channel and range of their first reply.
-           select r.lead_id, min(r.created_at) as at, (array_agg(r.channel order by r.created_at))[1] as channel
-           from email_messages r
-           where r.project_id = $1 and r.direction = 'inbound' and r.classification is distinct from 'bounce'
-           group by r.lead_id
-         ), text_replies as (
-           select count(*) filter (where f.channel = 'sms') as sms_replies, count(*) filter (where f.channel = 'whatsapp') as whatsapp_replies
-           from first_replies f join leads l on l.id = f.lead_id, w
-           where f.at >= w.lo and f.at < w.hi and ($5::uuid is null or l.segment_id = $5)
-         ), calls as (
-           -- A call counts once it's logged, on the day it was made. Calls the lead made aren't calls made.
-           select count(*) as calls, count(distinct c.lead_id) as call_leads,
-             count(*) filter (where c.outcome = any($6)) as connected,
-             count(*) filter (where c.outcome = 'meeting_booked') as call_meetings
-           from calls c, w
-           where c.project_id = $1 and c.status = 'done' and not c.inbound
-             and coalesce(c.called_at, c.closed_at) >= w.lo and coalesce(c.called_at, c.closed_at) < w.hi and ($5::uuid is null or c.segment_id = $5)
-         )
-         select linkedin.*, texts.*, text_replies.*, calls.*,
-           (select count(*) from social_posts p, w where p.project_id = $1 and p.status = 'posted' and p.posted_at >= w.lo and p.posted_at < w.hi) as posts
-         from linkedin, texts, text_replies, calls",
+    let (sent, leads): (i64, i64) = sqlx::query_as(
+        "with w as (select $2::date::timestamp at time zone $4 as lo, ($3::date + 1)::timestamp at time zone $4 as hi)
+         select count(*), count(distinct m.lead_id) from linkedin_messages m join leads l on l.id = m.lead_id, w
+         where m.project_id = $1 and m.status = 'done' and m.done_at >= w.lo and m.done_at < w.hi and ($5::uuid is null or l.segment_id = $5)",
     )
     .bind(id)
     .bind(from)
     .bind(to)
     .bind(tz)
     .bind(q.segment_id)
-    .bind(&crate::calls::CONNECTED[..])
     .fetch_one(db)
     .await?;
-    let row = |channel, sent, leads| ChannelRow { channel, sent, leads, replies: None, reply_rate: None, connect_rate: None, meetings: None };
-    let texts = |channel, sent, leads, replies| ChannelRow { replies: Some(replies), reply_rate: rate(replies, leads), ..row(channel, sent, Some(leads)) };
-    let mut rows = vec![
-        email,
-        row("linkedin", c.linkedin, Some(c.linkedin_leads)),
-        texts("sms", c.sms, c.sms_leads, c.sms_replies),
-        texts("whatsapp", c.whatsapp, c.whatsapp_leads, c.whatsapp_replies),
-        ChannelRow { connect_rate: rate(c.connected, c.calls), meetings: Some(c.call_meetings), ..row("call", c.calls, Some(c.call_leads)) },
-    ];
-    if q.segment_id.is_none() {
-        rows.push(row("social", c.posts, None));
-    }
-    Ok(rows)
-}
-
-/// The calls logged in the range, counted by the weekday and hour where the lead was, from their number or country, else
-/// the project's zone. Calls count on the day they were made, and only the team's, like the channel row. A mailbox filter has
-/// none.
-async fn call_slots(db: &PgPool, id: Uuid, q: &AnalyticsQuery, from: NaiveDate, to: NaiveDate, tz: &str) -> sqlx::Result<Vec<CallSlot>> {
-    if q.mailbox_id.is_some() {
-        return Ok(vec![]);
-    }
-    let calls: Vec<(Option<Ts>, Option<String>, String, String)> = sqlx::query_as(
-        "with w as (select $2::date::timestamp at time zone $4 as lo, ($3::date + 1)::timestamp at time zone $4 as hi)
-         select coalesce(c.called_at, c.closed_at), c.outcome, l.phone, l.country_code from calls c join leads l on l.id = c.lead_id, w
-         where c.project_id = $1 and c.status = 'done' and not c.inbound
-           and coalesce(c.called_at, c.closed_at) >= w.lo and coalesce(c.called_at, c.closed_at) < w.hi and ($5::uuid is null or c.segment_id = $5)",
-    )
-    .bind(id)
-    .bind(from)
-    .bind(to)
-    .bind(tz)
-    .bind(q.segment_id)
-    .fetch_all(db)
-    .await?;
-    let mut slots: BTreeMap<(i32, i32), (i64, i64)> = BTreeMap::new();
-    for (at, outcome, phone, country) in calls {
-        let Some(local) = at.map(|at| at.with_timezone(&crate::calls::zone(&phone, &country, tz))) else { continue };
-        let slot = slots.entry((local.weekday().number_from_monday() as i32, local.hour() as i32)).or_default();
-        slot.0 += 1;
-        slot.1 += i64::from(outcome.is_some_and(|o| crate::calls::CONNECTED.contains(&o.as_str())));
-    }
-    Ok(slots.into_iter().map(|((weekday, hour), (calls, connected))| CallSlot { weekday, hour, calls, connected }).collect())
+    let linkedin = ChannelRow { channel: "linkedin", sent, leads: Some(leads), replies: None, reply_rate: None };
+    Ok(vec![email, linkedin])
 }
 
 async fn project_analytics(
@@ -879,7 +771,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{Analytics, AnalyticsQuery, analytics};
-    use crate::auth::{ApiKeyAuth, Auth};
+    use crate::auth::Auth;
     use crate::error::AppError;
     use crate::models::Ts;
 
@@ -1013,45 +905,6 @@ mod tests {
             .execute(db)
             .await
             .unwrap();
-        sqlx::query(
-            "insert into text_messages (project_id, lead_id, segment_id, channel, kind, to_number, status, sent_at) values ($1, $2, $3, 'sms', 'sequence', '+15550100', 'delivered', '2026-10-10 13:00Z')",
-        )
-        .bind(project)
-        .bind(l5)
-        .bind(alpha)
-        .execute(db)
-        .await
-        .unwrap();
-        // Calls made in October: two answered, one of them booked, and a no answer. One still open, one from September and one the
-        // lead made don't count.
-        for (lead, segment, status, outcome, at, inbound) in [
-            (l1, Some(alpha), "done", Some("connected"), "2026-10-10 14:00Z", false),
-            (l2, Some(alpha), "done", Some("meeting_booked"), "2026-10-11 14:00Z", false),
-            (l1, Some(alpha), "done", Some("no_answer"), "2026-10-12 14:00Z", false),
-            (l6, Some(beta), "open", None, "2026-10-12 14:00Z", false),
-            (l6, Some(beta), "done", Some("connected"), "2026-09-12 14:00Z", false),
-            (l1, Some(alpha), "done", Some("connected"), "2026-10-13 14:00Z", true),
-        ] {
-            sqlx::query(
-                "insert into calls (project_id, lead_id, segment_id, kind, status, outcome, called_at, closed_at, inbound)
-                 values ($1, $2, $3, 'manual', $4, $5, $6::timestamptz, $6::timestamptz, $7)",
-            )
-            .bind(project)
-            .bind(lead)
-            .bind(segment)
-            .bind(status)
-            .bind(outcome)
-            .bind(at)
-            .bind(inbound)
-            .execute(db)
-            .await
-            .unwrap();
-        }
-        sqlx::query("insert into social_posts (project_id, platform, body, status, posted_at) values ($1, 'x', 'Hello', 'posted', '2026-10-15 12:00Z')")
-            .bind(project)
-            .execute(db)
-            .await
-            .unwrap();
         Seeded { org, project, alpha, second_mailbox: m2 }
     }
 
@@ -1142,17 +995,9 @@ mod tests {
         let channels: Vec<_> = a["channels"].as_array().unwrap().iter().map(|c| pick(c, &["channel", "sent", "leads", "replies"])).collect();
         assert_eq!(
             channels,
-            [("email", 5, Some(4), Some(2)), ("linkedin", 1, Some(1), None), ("sms", 1, Some(1), Some(0)), ("whatsapp", 0, Some(0), Some(0)), ("call", 3, Some(2), None),
-             ("social", 1, None, None)]
+            [("email", 5, Some(4), Some(2)), ("linkedin", 1, Some(1), None)]
                 .map(|(c, sent, leads, replies)| vec![serde_json::Value::from(c), sent.into(), leads.into(), replies.into()])
         );
-        let calls = a["channels"].as_array().unwrap().iter().find(|c| c["channel"] == "call").unwrap();
-        assert_eq!((calls["connect_rate"].as_f64(), calls["meetings"].as_i64()), (Some(2.0 / 3.0), Some(1)));
-        assert!(a["channels"][0]["connect_rate"].is_null() && a["channels"][0]["meetings"].is_null(), "only calls have them");
-        // 10:00 in New York on Saturday and Monday, and 15:00 on Sunday for the lead in London.
-        let slots: Vec<_> =
-            a["call_heatmap"].as_array().unwrap().iter().map(|c| ["weekday", "hour", "calls", "connected"].map(|k| c[k].as_i64().unwrap())).collect();
-        assert_eq!(slots, [[1, 10, 1, 0], [6, 10, 1, 1], [7, 15, 1, 1]]);
     }
 
     // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
@@ -1216,7 +1061,7 @@ mod tests {
     #[ignore = "needs Postgres"]
     async fn ranges_are_checked_and_stay_in_the_organization(db: PgPool) {
         let s = seed(&db).await;
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let range = |from: &str, to: &str| AnalyticsQuery { from: Some(day(from)), to: Some(day(to)), ..Default::default() };
         assert!(matches!(analytics(&db, s.project, &range("2026-10-02", "2026-10-01")).await, Err(AppError::BadRequest(_))));
         assert!(matches!(analytics(&db, s.project, &range("2025-10-31", "2026-10-31")).await, Err(AppError::BadRequest(_))));
@@ -1226,7 +1071,7 @@ mod tests {
         // The last 30 days by default, ending today in the project's time zone.
         let Json(recent): Json<Analytics> = super::project_analytics(
             State(state.clone()),
-            Auth { user_id: Uuid::new_v4(), org_id: s.org, role: "owner".into(), token_hash: String::new() },
+            Auth { user_id: Uuid::new_v4(), org_id: s.org },
             Path(s.project),
             Query(AnalyticsQuery::default()),
         )
@@ -1237,10 +1082,8 @@ mod tests {
 
         // Another organization's project looks like one that doesn't exist.
         let other: Uuid = sqlx::query_scalar("insert into organizations (name) values ('Other') returning id").fetch_one(&db).await.unwrap();
-        let session = Auth { user_id: Uuid::new_v4(), org_id: other, role: "owner".into(), token_hash: String::new() };
+        let session = Auth { user_id: Uuid::new_v4(), org_id: other };
         let refused = super::project_analytics(State(state.clone()), session, Path(s.project), Query(october())).await;
-        assert!(matches!(refused, Err(AppError::NotFound)));
-        let refused = super::super::api_v1::project_analytics(State(state), ApiKeyAuth::org(other), Path(s.project), Query(october())).await;
         assert!(matches!(refused, Err(AppError::NotFound)));
     }
 
@@ -1344,8 +1187,9 @@ mod tests {
             .await
             .unwrap();
         }
-        let state = crate::autopilot::tests::state(db.clone());
-        let api = || super::super::api_v1::project_analytics(State(state.clone()), ApiKeyAuth::org(s.org), Path(s.project), Query(october()));
+        let state = crate::state::tests::state(db.clone());
+        let owner = Auth { user_id: Uuid::new_v4(), org_id: s.org };
+        let api = || super::project_analytics(State(state.clone()), owner.clone(), Path(s.project), Query(october()));
         let Json(usd) = api().await.unwrap();
         let usd = serde_json::to_value(usd).unwrap();
         assert_eq!((usd["totals"]["revenue_per_meeting_cents"].as_i64(), usd["previous"]["revenue_per_meeting_cents"].as_i64()), (Some(100_000), Some(30_000)));

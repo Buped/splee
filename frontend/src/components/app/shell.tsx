@@ -1,45 +1,30 @@
 "use client";
 
 import Link from "next/link";
-import { useParams, usePathname, useRouter } from "next/navigation";
+import { useParams, usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import useSWR, { SWRConfig } from "swr";
-import { ArrowUpRight, ChevronsUpDown, HeartHandshake, Inbox, LogOut, Mail, Menu, Plus, SquareKanban, Sun, X } from "lucide-react";
-import { SupportChat } from "@/components/support-chat";
+import { ChevronsUpDown, Menu, Plus, X } from "lucide-react";
 import { Logo } from "@/components/ui/logo";
-import { Address, Favicon, Spinner, Toasts } from "@/components/ui/misc";
-import { api } from "@/lib/api";
-import { dropPushHere, keepPushFor } from "@/lib/push";
-import { SOURCE_URL } from "@/lib/source";
+import { Favicon, Spinner, Toasts } from "@/components/ui/misc";
 import type { ProjectSummary } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { keepLoadedOnError } from "@/hooks/keep-loaded";
 import { fetcher, useMe } from "@/hooks/use-me";
-import { AskSplee } from "./ask-splee";
-import { IncomingCalls } from "./incoming-calls";
-import { ShortcutsDialog } from "./work/shortcuts-dialog";
 import { LoadError } from "./work/states";
-import { needsReply, orgNav, projectNav, type NavCount } from "./nav";
+import { orgNav, projectNav, type NavCount } from "./nav";
 
 const LAST_PROJECT_KEY = "splee:last-project";
 
 const swrConfig = { use: [keepLoadedOnError] };
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const router = useRouter();
   const pathname = usePathname();
-  const params = useParams<{ projectId?: string; segId?: string; questionnaireId?: string }>();
+  const params = useParams<{ projectId?: string; segId?: string }>();
   const { me, error, isLoading, mutate } = useMe();
   const { data: projects } = useSWR<ProjectSummary[]>(me ? "/projects" : null, fetcher);
-  // A campaign or questionnaire leads with its name, so two open tabs aren't both "Campaigns". Same keys and error handling
-  // as those pages, so this reads what they load rather than fetching again, and drops the name when they show an error.
-  const detailKey = !me
-    ? null
-    : params.segId
-      ? `/segments/${params.segId}`
-      : params.questionnaireId
-        ? `/questionnaires/${params.questionnaireId}`
-        : null;
+  // A campaign leads with its name, so two open tabs aren't both "Campaigns".
+  const detailKey = me && params.segId ? `/segments/${params.segId}` : null;
   const detail = useSWR<{ name: string }>(detailKey, fetcher, swrConfig);
   // The phone menu remembers the page it was opened on, so following any link closes it without an effect.
   const [menuPath, setMenuPath] = useState<string | null>(null);
@@ -48,12 +33,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const openRef = useRef<HTMLButtonElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const mainRef = useRef<HTMLElement>(null);
-
-  // A push subscription someone else made in this browser stops here, before it brings this person their leads.
-  const userId = me?.user.id;
-  useEffect(() => {
-    if (userId) void keepPushFor(userId);
-  }, [userId]);
 
   useEffect(() => {
     if (params.projectId) localStorage.setItem(LAST_PROJECT_KEY, params.projectId);
@@ -91,10 +70,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, [menuOpen]);
 
-  useEffect(() => {
-    if (me === null) router.replace(`/signin?next=${encodeURIComponent(pathname)}`);
-  }, [me, pathname, router]);
-
   // Without this, a server error or an unreachable backend left the spinner below up forever.
   if (!me && error) return <LoadError error={error} what="your account" retry={() => mutate()} page className="min-h-screen" />;
 
@@ -116,16 +91,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const item = detail.error ? undefined : detail.data?.name;
   const pageTitle = (item ? `${item} · ` : "") + titleFor(pathname, projectId, project);
 
-  const logout = async () => {
-    await dropPushHere();
-    await api("/auth/logout", { method: "POST" });
-    router.replace("/signin");
-  };
-
   return (
     <div className="flex min-h-screen flex-col lg:flex-row">
       <PageTitle title={pageTitle} />
-      <ShortcutsDialog />
       {/* The first Tab stop, past the 40 or more sidebar links. Focus moves into the page without changing the URL, or scrolling
           the page title under the phone header. The page takes focus only for this, so a click on empty space in it doesn't
           start Tab over from its top. */}
@@ -152,7 +120,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </header>
       {menuOpen && <div className="fixed inset-0 z-40 bg-black/30 lg:hidden" onClick={() => setMenuPath(null)} />}
 
-      {/* No transform for the slide-in: it would turn the support chat's fixed panel relative to this aside. */}
+      {/* No transform for the slide-in, so fixed children of the aside stay relative to the page. */}
       <aside
         className={cn(
           "fixed inset-y-0 left-0 z-40 h-dvh w-60 shrink-0 flex-col border-r border-border bg-background lg:sticky lg:top-0 lg:z-auto lg:flex lg:h-screen",
@@ -167,11 +135,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <ProjectSwitcher projects={projects} current={project} />
-        {projectId && (
-          <div className="px-2 pt-2">
-            <AskSplee projectId={projectId} />
-          </div>
-        )}
 
         {/* The nav doesn't fit a laptop's height, so its edges fade: a cut-off item shows there's more to scroll to. Scrolled
             to either end, they only cover padding: the first group's mt-4 at the top and pb-8 at the bottom. The scroll
@@ -192,66 +155,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             ))}
 
           <div className="mt-4">
-            <p className="px-2 pb-1 font-mono text-[11px] tracking-wide text-muted-foreground uppercase">All projects</p>
-            <NavLink href="/app/today" icon={Sun} label="Today" active={pathname === "/app/today"} />
-            <NavLink href="/app/inbox" icon={Inbox} label="Inbox" active={pathname === "/app/inbox"} count={<Count {...needsReply()} />} />
-            <NavLink href="/app/emails" icon={Mail} label="Emails" active={pathname === "/app/emails"} />
-            <NavLink href="/app/pipeline" icon={SquareKanban} label="Pipeline" active={pathname === "/app/pipeline"} />
-            <NavLink href="/app/customers" icon={HeartHandshake} label="Customers" active={pathname === "/app/customers"} />
-          </div>
-
-          <div className="mt-4">
-            <p className="px-2 pb-1 font-mono text-[11px] tracking-wide text-muted-foreground uppercase">{me.org.name}</p>
-            {orgNav
-              .filter((item) => !item.admin || me.role === "owner" || me.role === "admin")
-              .map((item) => (
-                <NavLink key={item.href} href={item.href} icon={item.icon} label={item.label} active={pathname.startsWith(item.href)} />
-              ))}
+            <p className="px-2 pb-1 font-mono text-[11px] tracking-wide text-muted-foreground uppercase">Sending</p>
+            {orgNav.map((item) => (
+              <NavLink key={item.href} href={item.href} icon={item.icon} label={item.label} active={pathname.startsWith(item.href)} />
+            ))}
           </div>
         </nav>
-
-        <div className="border-t border-border p-3">
-          <SupportChat inSidebar />
-          <a
-            href={SOURCE_URL}
-            target="_blank"
-            rel="noreferrer"
-            className="flex items-center justify-between rounded-lg px-2 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground"
-          >
-            Source code <ArrowUpRight className="size-3.5" />
-          </a>
-          <div className="mt-1 flex items-center justify-between gap-2 px-2 py-1.5">
-            <div className="min-w-0">
-              <p className="truncate text-sm font-medium">{me.user.name || me.user.email}</p>
-              <p className="text-xs text-muted-foreground"><Address email={me.user.email} /></p>
-            </div>
-            <button onClick={logout} className="rounded-md p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="Sign out">
-              <LogOut className="size-4" />
-            </button>
-          </div>
-        </div>
       </aside>
 
       <main ref={mainRef} id="content" inert={menuOpen} className="min-w-0 flex-1 outline-none">
         <SWRConfig value={swrConfig}>{children}</SWRConfig>
       </main>
       <Toasts />
-      <IncomingCalls />
     </div>
   );
 }
 
 /** "Leads · Acme" for project pages, "Team · Splee" for the rest. */
 // Project pages that aren't in the sidebar.
-const EXTRA_PROJECT_PAGES: Record<string, string> = { new: "New campaign", docs: "API docs" };
-const EXTRA_ORG_PAGES: Record<string, string> = {
-  "/app/today": "Today",
-  "/app/inbox": "Inbox",
-  "/app/emails": "Emails",
-  "/app/pipeline": "Pipeline",
-  "/app/customers": "Customers",
-  "/app/onboarding": "New project",
-};
+const EXTRA_PROJECT_PAGES: Record<string, string> = { new: "New campaign" };
+const EXTRA_ORG_PAGES: Record<string, string> = { "/app/onboarding": "New project" };
 
 function titleFor(pathname: string, projectId: string | null, project?: ProjectSummary): string {
   if (projectId && pathname.startsWith(`/app/p/${projectId}`)) {

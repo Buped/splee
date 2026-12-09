@@ -1,4 +1,4 @@
-//! Step 6 (first emails), follow-ups, LinkedIn sequences and text steps.
+//! Step 6 (first emails), follow-ups and LinkedIn sequences.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,7 +13,6 @@ use super::{Ctx, Outcome};
 use crate::language::{self, Language};
 use crate::models::{EmailMessage, Lead, Project, Segment, SegmentStep, Variant};
 use crate::my_copy::{self, Copies, Fields, Filled, Sender, Template};
-use crate::{hiring, tech};
 
 macro_rules! writer {
     () => {
@@ -22,7 +21,7 @@ macro_rules! writer {
          offers. Never use placeholders such as [Name] or {company}. Plain text only."
     };
 }
-/// For LinkedIn messages and texts.
+/// For LinkedIn messages.
 const WRITER: &str = writer!();
 /// For emails, which spam filters read. See spam_words.rs.
 const EMAIL_WRITER: &str =
@@ -92,44 +91,6 @@ pub fn signature<'a>(signature: &'a str, sender_name: &'a str) -> &'a str {
     if signature.trim().is_empty() { sender_name.trim() } else { signature.trim() }
 }
 
-/// Saves an email the agent wrote for a lead as a draft in their thread: from the mailbox that last wrote to them, under
-/// "Re:" and that email's subject, or as a new email with `subject` when nothing was sent yet. `body` is already signed.
-pub(super) async fn draft_in_thread(
-    tx: &mut sqlx::PgConnection,
-    lead: &Lead,
-    kind: &str,
-    subject: &str,
-    body: &str,
-    language: &str,
-) -> sqlx::Result<Uuid> {
-    let last: Option<(Option<Uuid>, String)> = sqlx::query_as(
-        "select mailbox_id, subject from email_messages where lead_id = $1 and direction = 'outbound' and status = 'sent' order by sent_at desc limit 1",
-    )
-    .bind(lead.id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let (mailbox, subject) = match last {
-        Some((mailbox, s)) if !s.trim().is_empty() => (mailbox, if s.to_lowercase().starts_with("re:") { s } else { format!("Re: {s}") }),
-        Some((mailbox, _)) => (mailbox, subject.trim().to_string()),
-        None => (None, subject.trim().to_string()),
-    };
-    sqlx::query_scalar(
-        "insert into email_messages (project_id, lead_id, segment_id, mailbox_id, direction, kind, subject, body, status, to_email, language)
-         values ($1, $2, $3, $4, 'outbound', $5, $6, $7, 'draft', $8, $9) returning id",
-    )
-    .bind(lead.project_id)
-    .bind(lead.id)
-    .bind(lead.segment_id)
-    .bind(mailbox)
-    .bind(kind)
-    .bind(&subject)
-    .bind(body)
-    .bind(&lead.email)
-    .bind(language)
-    .fetch_one(&mut *tx)
-    .await
-}
-
 pub(super) async fn materials(ctx: &Ctx, project_id: Uuid) -> anyhow::Result<String> {
     let rows: Vec<(String, String, String, String)> =
         sqlx::query_as("select kind, title, content, url from materials where project_id = $1 order by created_at limit 12")
@@ -146,17 +107,9 @@ pub(super) async fn materials(ctx: &Ctx, project_id: Uuid) -> anyhow::Result<Str
         .join("\n"))
 }
 
-/// What's known about each lead's company beyond the lead itself, by lowercase domain, and how we know the lead.
+/// What's known about each lead's company beyond the lead itself, by lowercase domain.
 #[derive(Default)]
 pub(super) struct CompanySignals {
-    /// Open roles that match the project's hiring signals. Two at most, newest first.
-    posts: HashMap<String, Vec<Value>>,
-    /// "Uses HubSpot and Intercom", naming only the project's tech picks.
-    tech: HashMap<String, String>,
-    /// By lead: the company they left and what they did with us there, for leads a job change made. See jobchanges.rs.
-    history: HashMap<Uuid, Value>,
-    /// The company's leading funding or news signal from the last 90 days. See signals/.
-    news: HashMap<String, crate::signals::Brief>,
     /// The team's research questions set to be used in emails, with the company's answers. See research.rs.
     research: HashMap<String, Vec<Value>>,
 }
@@ -164,18 +117,8 @@ pub(super) struct CompanySignals {
 pub(super) async fn company_signals(ctx: &Ctx, leads: &[&Lead]) -> anyhow::Result<CompanySignals> {
     let Some(project_id) = leads.first().map(|l| l.project_id) else { return Ok(CompanySignals::default()) };
     let domains: Vec<String> = leads.iter().filter_map(|l| l.company_domain.clone()).collect();
-    let mut posts: HashMap<String, Vec<Value>> = HashMap::new();
-    for post in hiring::open_at(ctx.db(), project_id, &domains).await? {
-        let found = posts.entry(post.domain.to_lowercase()).or_default();
-        if found.len() < 2 {
-            found.push(json!({"role": post.title, "url": post.url, "excerpt": post.excerpt}));
-        }
-    }
-    let ids: Vec<Uuid> = leads.iter().map(|l| l.id).collect();
-    let (tech, history) = (tech::fact_lines(ctx.db(), project_id, &domains).await?, crate::jobchanges::histories(ctx.db(), &ids).await?);
-    let news = crate::signals::leading(ctx.db(), project_id, &domains).await?;
     let research = super::research::briefs(ctx.db(), project_id, &domains).await?;
-    Ok(CompanySignals { posts, tech, history, news, research })
+    Ok(CompanySignals { research })
 }
 
 pub(super) fn lead_brief(lead: &Lead, signals: &CompanySignals) -> Value {
@@ -192,25 +135,8 @@ pub(super) fn lead_brief(lead: &Lead, signals: &CompanySignals) -> Value {
         "facts": lead.personalization["facts"],
     });
     let domain = lead.company_domain.as_ref().map(|d| d.to_lowercase()).unwrap_or_default();
-    if let Some(posts) = signals.posts.get(&domain) {
-        brief["hiring"] = json!(posts);
-    }
-    if let Some(line) = signals.tech.get(&domain) {
-        brief["tech"] = json!(line);
-    }
-    if let Some(news) = signals.news.get(&domain) {
-        let source = if news.kind == "funding_filing" { "an SEC Form D filing" } else { "their own blog" };
-        brief["news"] = json!({"what": news.headline, "title": news.title, "date": news.happened_on.to_string(), "source": source});
-    }
     if let Some(answers) = signals.research.get(&domain) {
         brief["research"] = json!(answers);
-    }
-    let reasons = crate::score::opener_reasons(&lead.score_reasons);
-    if !reasons.is_empty() {
-        brief["why_now"] = json!(reasons);
-    }
-    if let Some(history) = signals.history.get(&lead.id) {
-        brief["history"] = history.clone();
     }
     brief
 }
@@ -236,21 +162,14 @@ struct Draft {
     #[serde(default)]
     subject: String,
     body: String,
-    /// The lead's personal page, asked for in campaigns with lead pages.
-    #[serde(default)]
-    page: Option<crate::lead_pages::PageDraft>,
 }
 
-fn drafts_schema(with_subject: bool, with_page: bool) -> Value {
+fn drafts_schema(with_subject: bool) -> Value {
     let mut properties = json!({"lead_id": {"type": "string"}, "body": {"type": "string"}});
     let mut required = vec!["lead_id", "body"];
     if with_subject {
         properties["subject"] = json!({"type": "string"});
         required.push("subject");
-    }
-    if with_page {
-        properties["page"] = crate::lead_pages::schema();
-        required.push("page");
     }
     json!({
         "type": "object",
@@ -260,7 +179,7 @@ fn drafts_schema(with_subject: bool, with_page: bool) -> Value {
 }
 
 /// Asks for drafts and keeps the ones that belong to `leads` and contain no placeholders. One retry when some are missing.
-async fn ask_drafts(ctx: &Ctx, prompt: String, leads: &[Lead], with_subject: bool, with_page: bool) -> anyhow::Result<HashMap<Uuid, Draft>> {
+async fn ask_drafts(ctx: &Ctx, prompt: String, leads: &[Lead], with_subject: bool) -> anyhow::Result<HashMap<Uuid, Draft>> {
     let mut result = HashMap::new();
     for attempt in 0..2 {
         let missing: Vec<&Lead> = leads.iter().filter(|l| !result.contains_key(&l.id)).collect();
@@ -271,7 +190,7 @@ async fn ask_drafts(ctx: &Ctx, prompt: String, leads: &[Lead], with_subject: boo
         let list = serde_json::to_string_pretty(&missing.iter().map(|l| lead_brief(l, &signals)).collect::<Vec<_>>())?;
         let retry = if attempt > 0 { "\nWrite every email in full, with real names, and no placeholders." } else { "" };
         let drafts: Drafts =
-            ctx.ask(&Call::writing(EMAIL_WRITER, format!("{prompt}\n\nLeads (write exactly one email per lead_id):\n{list}{retry}"), drafts_schema(with_subject, with_page))).await?;
+            ctx.ask(&Call::writing(EMAIL_WRITER, format!("{prompt}\n\nLeads (write exactly one email per lead_id):\n{list}{retry}"), drafts_schema(with_subject))).await?;
         for d in drafts.emails {
             let known = missing.iter().any(|l| l.id == d.lead_id);
             if known && !d.body.trim().is_empty() && !has_placeholder(&d.body) && !has_placeholder(&d.subject) {
@@ -417,18 +336,10 @@ async fn write_campaign(
     let mut saved = 0;
     for batch in company_batches(leads) {
         ctx.log(format!("{label}: writing to {}…", batch.iter().map(|l| l.first_name.as_str()).collect::<Vec<_>>().join(", "))).await?;
-        let pages = segment.is_some_and(|s| s.lead_pages);
-        let prompt = if pages { format!("{prompt}{}", crate::lead_pages::RULE) } else { prompt.clone() };
-        let drafts = ask_drafts(ctx, prompt, &batch, true, pages).await?;
+        let drafts = ask_drafts(ctx, prompt.clone(), &batch, true).await?;
         for lead in &batch {
             let Some(d) = drafts.get(&lead.id) else { continue };
-            let body = match d.page.as_ref().filter(|p| pages && !p.headline.trim().is_empty()) {
-                Some(page) => {
-                    let token = crate::lead_pages::save(ctx.db(), lead, page).await?;
-                    crate::lead_pages::with_link(&d.body, &page.link_line, &crate::lead_pages::url(&ctx.state.cfg.public_url, &token))
-                }
-                None => d.body.clone(),
-            };
+            let body = d.body.clone();
             save_initial(ctx, lead, segment, d.subject.trim(), &settings.sign(&body), lang, holdout.contains(&lead.id).then_some(false)).await?;
             saved += 1;
         }
@@ -583,22 +494,8 @@ fn initial_prompt(
          - Subject: \"{name} x <their company name>\", e.g. \"Larksilk x Tupelo Honey Flower\".\n\
          - Start with a greeting and their first name on its own line, like \"Hi Dana,\".\n\
          - First sentence: one specific observation about their business from the lead's hook or facts. No flattery, no \"I hope this finds you well\", no \"I came across\".\n\
-         - A lead's \"hiring\" lists roles their company has open right now, from its job board. When one is a role our offer helps \
-         with, it usually makes the best first observation: name the role in plain words and tie it to what we do. Never paste the link.\n\
-         - A lead's \"tech\" names tools their company uses that matter to our offer, like \"Uses HubSpot\". When no job post fits, it can \
-         make the first observation: name the tool plainly and tie it to what we do. Never say how we know.\n\
-         - A lead's \"news\" is something their company did in the last 90 days, as its \"source\" reported it: money raised, a \
-         launch, an acquisition, a new office or a new leader. When no job post fits, it can make the first observation. Say it \
-         plainly and only as \"what\" and \"title\" put it: keep the amount as given, call a filing raising money, never name a round \
-         or an investor it doesn't name, and never say how we know. Never paste the link.\n\
          - A lead's \"research\" holds questions our team asked about their company with the answers we found. They're facts you \
          can build the first observation or the problem on. Never quote the question or say we researched them.\n\
-         - A lead's \"why_now\" holds the two strongest reasons the lead ranks high, as the user sees them on the lead. The first \
-         sentence may build on one that's about their company, like a hire or their size. Never mention a visit to our website, a page \
-         they read, their reply or a deal.\n\
-         - A lead's \"history\" means they already know us: at their previous company they did what it says, and they just started \
-         their new role. Open with that plainly instead of an observation, like \"You worked with us at Acme, so I wanted to say \
-         congrats on the new role.\" Then say how we could help at the new company. Never say how we noticed the move.\n\
          - Then one or two sentences that tie that observation to a concrete problem and how we solve it.\n\
          - End with one short question as the call to action: {cta}.{booking}\n\
          - At most {max_words} words. Tone: {tone}.\n\
@@ -923,7 +820,7 @@ async fn write_follow_ups(ctx: &Ctx, project_id: Uuid, lead_ids: &[Uuid], rewrit
             Some(body) => body,
             None => {
                 ctx.log(format!("writing follow-up {step} to {}…", lead.first_name)).await?;
-                let mut drafts = ask_drafts(ctx, prompt, std::slice::from_ref(lead), false, false).await?;
+                let mut drafts = ask_drafts(ctx, prompt, std::slice::from_ref(lead), false).await?;
                 let Some(d) = drafts.remove(&lead.id) else { continue };
                 d.body
             }
@@ -1062,78 +959,6 @@ pub async fn linkedin_run(ctx: &Ctx) -> anyhow::Result<Outcome> {
     Ok(Outcome::new("LinkedIn sequence ready"))
 }
 
-#[derive(Deserialize)]
-struct TextsInput {
-    lead_ids: Vec<Uuid>,
-}
-
-#[derive(Deserialize)]
-struct WrittenText {
-    text: String,
-}
-
-/// Writes each lead's next SMS step that's due, from the sender loop (twilio::schedule). The code adds the sender's name and the
-/// STOP line where they're missing, and keeps it to twilio::SMS_MAX_CHARS.
-pub async fn texts_run(ctx: &Ctx) -> anyhow::Result<Outcome> {
-    let input: TextsInput = ctx.input()?;
-    let project_id = ctx.project_id()?;
-    let (project, profile) = load_project(ctx, project_id).await?;
-    let settings = WriterSettings::load(ctx, project_id).await?;
-    let mut written = 0;
-    for step in crate::twilio::due_steps(ctx.db(), Some(&input.lead_ids)).await? {
-        if step.project_id != project_id || step.channel != "sms" {
-            continue;
-        }
-        let lead = sqlx::query_as::<_, Lead>("select * from leads where id = $1").bind(step.lead_id).fetch_one(ctx.db()).await?;
-        let emails: Vec<String> = sqlx::query_scalar(
-            "select body from email_messages where lead_id = $1 and direction = 'outbound' and kind in ('initial', 'follow_up') and status = 'sent'
-             order by step",
-        )
-        .bind(lead.id)
-        .fetch_all(ctx.db())
-        .await?;
-        let texts: Vec<String> =
-            sqlx::query_scalar("select body from text_messages where lead_id = $1 and status in ('sent', 'delivered') order by sent_at")
-                .bind(lead.id)
-                .fetch_all(ctx.db())
-                .await?;
-        let earlier = emails
-            .iter()
-            .enumerate()
-            .map(|(i, b)| format!("--- email {} ---\n{b}", i + 1))
-            .chain(texts.iter().enumerate().map(|(i, b)| format!("--- text {} ---\n{b}", i + 1)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let who = if settings.sender_name.trim().is_empty() { format!("the team at {}", profile.name) } else { settings.sender_name.trim().to_string() };
-        let extra = [settings.email_instructions.trim(), step.instructions.trim()].iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join(" ");
-        let prompt = format!(
-            "Write text message number {n} to the lead below, from {sender}. They got these and have not replied:\n{earlier}\n\n\
-             Lead:\n{lead}\n\nAbout us:\n{brief}\n\n\
-             Rules: a text, not an email, so at most 260 characters, plain words, no subject, no links, no emoji and no sign-off. Start with \
-             their first name{intro}. One short reason to talk, then one easy question. Tone: {tone}.{extra}\n{language}",
-            n = step.step,
-            sender = settings.sender(&profile),
-            lead = serde_json::to_string_pretty(&lead_brief(&lead, &company_signals(ctx, &[&lead]).await?))?,
-            brief = profile.brief(project.domain.as_deref()),
-            intro = if step.step == 1 { format!(", then say it's {who}, since this is the first text they get from us") } else { String::new() },
-            tone = settings.tone,
-            language = language::instruction(language::for_lead(ctx.db(), lead.id).await?),
-            extra = if extra.is_empty() { String::new() } else { format!(" Also: {extra}") },
-        );
-        ctx.log(format!("writing text {} to {}…", step.step, lead.first_name)).await?;
-        let schema = json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] });
-        let draft: WrittenText = ctx.ask(&Call::writing(WRITER, prompt, schema)).await?;
-        if draft.text.trim().is_empty() || has_placeholder(&draft.text) {
-            continue;
-        }
-        let body = crate::twilio::finish_sms(&draft.text, &settings.sender_name, &profile.name, &lead.phone, step.first);
-        if crate::twilio::insert_step(ctx.db(), &step, &lead, &body, None).await? {
-            written += 1;
-        }
-    }
-    Ok(Outcome::new(format!("Wrote {written} texts")))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicI32;
@@ -1143,7 +968,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Ctx, company_signals, insert_follow_up, lead_brief, own_email_rule, save_initial, variant_rule};
+    use super::{Ctx, insert_follow_up, own_email_rule, save_initial, variant_rule};
     use crate::ab_test::{self, tests::{add_leads, seed}};
     use crate::agent::fake;
     use crate::agent::sdk::Call;
@@ -1171,7 +996,7 @@ mod tests {
             .fetch_one(db)
             .await
             .unwrap();
-        Ctx { state: crate::autopilot::tests::state(db.clone()), run, step: AtomicI32::new(0) }
+        Ctx { state: crate::state::tests::state(db.clone()), run, step: AtomicI32::new(0) }
     }
 
     /// The fake model's answer to each kind of writing call: an email for every lead_id in the prompt, a LinkedIn sequence or a text.
@@ -1200,20 +1025,14 @@ mod tests {
     async fn every_message_to_a_lead_is_written_in_their_language(db: PgPool) {
         let c = seed(&db, 0).await;
         sqlx::query("update segments set language = 'lead' where id = $1").bind(c.segment).execute(&db).await.unwrap();
-        sqlx::query("insert into project_settings (project_id, paused, follow_ups, text_steps) values ($1, false, '[{\"delay_days\": 3, \"enabled\": true}]', '[{\"delay_days\": 1}]')")
+        sqlx::query("insert into project_settings (project_id, paused, follow_ups) values ($1, false, '[{\"delay_days\": 3, \"enabled\": true}]')")
             .bind(c.project)
             .execute(&db)
             .await
             .unwrap();
-        let org: Uuid = sqlx::query_scalar("select org_id from projects where id = $1").bind(c.project).fetch_one(&db).await.unwrap();
-        sqlx::query("insert into twilio_accounts (org_id, account_sid, api_key_sid, api_secret_enc, auth_token_enc, sms_from) values ($1, 'AC1', 'SK1', 'x', 'x', '+15550100')")
-            .bind(org)
-            .execute(&db)
-            .await
-            .unwrap();
         let leads = add_leads(&db, &c, 3).await;
-        for (lead, country, phone) in leads.iter().zip([("DE", "+4915112345678"), ("FR", "+33612345678"), ("US", "+12025550143")]).map(|(l, (c, p))| (l, c, p)) {
-            sqlx::query("update leads set country_code = $2, phone = $3 where id = $1").bind(lead.id).bind(country).bind(phone).execute(&db).await.unwrap();
+        for (lead, country) in leads.iter().zip(["DE", "FR", "US"]) {
+            sqlx::query("update leads set country_code = $2 where id = $1").bind(lead.id).bind(country).execute(&db).await.unwrap();
         }
         let leads: Vec<Lead> = sqlx::query_as("select * from leads where project_id = $1 order by created_at").bind(c.project).fetch_all(&db).await.unwrap();
         let (anna, camille, dana) = (&leads[0], &leads[1], &leads[2]);
@@ -1236,7 +1055,7 @@ mod tests {
         assert_eq!(language_of(anna), ("de".to_string(), "Betreff".to_string()));
         assert_eq!((language_of(camille).0.as_str(), language_of(dana).0.as_str()), ("fr", "en"));
 
-        // They went out, so each gets a follow-up and a text, in the same language.
+        // They went out, so each gets a follow-up in the same language.
         sqlx::query("update email_messages set status = 'sent', sent_at = now() - interval '4 days', message_id = gen_random_uuid()::text where kind = 'initial'")
             .execute(&db)
             .await
@@ -1256,12 +1075,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(follow_up, "de");
-
-        let ctx = run_ctx(&db, c.project, "write_texts", json!({ "lead_ids": [anna.id] })).await;
-        fake::answer_with(ctx.run.id, written);
-        super::texts_run(&ctx).await.unwrap();
-        let prompts = fake::prompts(ctx.run.id);
-        assert!(prompts.len() == 1 && prompts[0].contains("Write text message number 1") && prompts[0].contains("write in German"), "{prompts:#?}");
 
         let ctx = run_ctx(&db, c.project, "linkedin_sequence", json!({ "lead_id": camille.id })).await;
         fake::answer_with(ctx.run.id, written);
@@ -1412,164 +1225,6 @@ mod tests {
         let (status, variant): (String, Option<Uuid>) =
             sqlx::query_as("select status, variant_id from email_messages where lead_id = $1").bind(leads[0].id).fetch_one(&db).await.unwrap();
         assert_eq!((status.as_str(), variant), ("approved", None));
-    }
-
-    // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn a_campaign_with_lead_pages_writes_each_lead_a_page_and_links_it(db: PgPool) {
-        let c = seed(&db, 0).await;
-        sqlx::query("update segments set lead_pages = true where id = $1").bind(c.segment).execute(&db).await.unwrap();
-        let leads = add_leads(&db, &c, 1).await;
-        let ctx = ctx(&db, c.project).await;
-        let page = |call: &Call| {
-            let mut answer = written(call);
-            if call.schema["properties"]["emails"]["items"]["properties"].get("page").is_some() {
-                answer["emails"][0]["body"] = json!("Hi Ana,\n\nQuick question?");
-                answer["emails"][0]["page"] = json!({
-                    "headline": "  Fewer no-shows at Acme  ", "intro": "Ana, here's how.", "proof": "",
-                    "points": [{ "title": "Reminders", "body": "By text." }, { "title": "", "body": "dropped" }],
-                    "link_line": "I put together a page for Acme:"
-                });
-            }
-            answer
-        };
-        fake::answer_with(ctx.run.id, page);
-        assert_eq!(super::write_initial(&ctx, c.project, &leads, "").await.unwrap(), 1);
-        assert!(fake::prompts(ctx.run.id)[0].contains("Personal page: this campaign also gives each lead"));
-        let (token, headline, points): (String, String, Value) =
-            sqlx::query_as("select token, headline, points from lead_pages where lead_id = $1").bind(leads[0].id).fetch_one(&db).await.unwrap();
-        assert_eq!((headline.as_str(), points), ("Fewer no-shows at Acme", json!([{ "title": "Reminders", "body": "By text." }])));
-        let body: String = sqlx::query_scalar("select body from email_messages where lead_id = $1").bind(leads[0].id).fetch_one(&db).await.unwrap();
-        assert!(body.starts_with(&format!("Hi Ana,\n\nQuick question?\n\nI put together a page for Acme:\nhttp://localhost:3349/for/{token}")), "{body}");
-
-        // A rewrite rewrites the page and keeps its link.
-        let ctx = run_ctx(&db, c.project, "write_emails", json!({})).await;
-        fake::answer_with(ctx.run.id, page);
-        super::write_initial(&ctx, c.project, &leads, "").await.unwrap();
-        let again: String = sqlx::query_scalar("select token from lead_pages where lead_id = $1").bind(leads[0].id).fetch_one(&db).await.unwrap();
-        assert_eq!(again, token);
-
-        // Without the setting, no page is asked for.
-        sqlx::query("update segments set lead_pages = false where id = $1").bind(c.segment).execute(&db).await.unwrap();
-        let ctx = run_ctx(&db, c.project, "write_emails", json!({})).await;
-        fake::answer_with(ctx.run.id, written);
-        super::write_initial(&ctx, c.project, &leads, "").await.unwrap();
-        assert!(!fake::prompts(ctx.run.id)[0].contains("Personal page"));
-    }
-
-    // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn briefs_say_which_picked_tools_the_company_uses(db: PgPool) {
-        let c = seed(&db, 0).await;
-        let ctx = ctx(&db, c.project).await;
-        let leads = add_leads(&db, &c, 2).await;
-        for (lead, domain) in leads.iter().zip(["Acme.com", "plain.com"]) {
-            sqlx::query("update leads set company_domain = $2 where id = $1").bind(lead.id).bind(domain).execute(&db).await.unwrap();
-        }
-        sqlx::query("insert into tech_scans (domain, techs, scanned_at) values ('acme.com', '{HubSpot,Intercom,Cloudflare}', now()), ('plain.com', '{Cloudflare}', now())")
-            .execute(&db)
-            .await
-            .unwrap();
-        sqlx::query("insert into project_tech_picks (project_id, tech, kind, position) values ($1, 'HubSpot', 'competitor', 0), ($1, 'Intercom', 'uses', 1)")
-            .bind(c.project)
-            .execute(&db)
-            .await
-            .unwrap();
-        let leads: Vec<Lead> =
-            sqlx::query_as("select * from leads where id = any($1) order by company_domain").bind(leads.iter().map(|l| l.id).collect::<Vec<_>>()).fetch_all(&db).await.unwrap();
-        let signals = company_signals(&ctx, &leads.iter().collect::<Vec<_>>()).await.unwrap();
-        assert_eq!(lead_brief(&leads[0], &signals)["tech"], "Uses HubSpot and Intercom");
-        assert!(lead_brief(&leads[1], &signals).get("tech").is_none());
-    }
-
-    // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn briefs_carry_the_companys_recent_funding_or_news(db: PgPool) {
-        let c = seed(&db, 0).await;
-        let ctx = ctx(&db, c.project).await;
-        let leads = add_leads(&db, &c, 3).await;
-        for (lead, domain) in leads.iter().zip(["acme.example", "quiet.example", "old.example"]) {
-            sqlx::query("update leads set company_domain = $2 where id = $1").bind(lead.id).bind(domain).execute(&db).await.unwrap();
-        }
-        sqlx::query(
-            "insert into company_signals (project_id, domain, kind, source, key, happened_on, title, amount, offered, url) values
-               ($1, 'acme.example', 'launch', 'feed', 'a', current_date - 2, 'Introducing Acme Flow', null, null, 'https://acme.example/flow'),
-               ($1, 'acme.example', 'funding_filing', 'sec', 'b', current_date - 41, 'Acme Robotics, Inc.', 12000000, 15000000, 'https://www.sec.gov/b'),
-               ($1, 'old.example', 'funding_post', 'feed', 'c', current_date - 91, 'We raised our seed round', null, null, 'https://old.example/seed')",
-        )
-        .bind(c.project)
-        .execute(&db)
-        .await
-        .unwrap();
-        let leads: Vec<Lead> =
-            sqlx::query_as("select * from leads where id = any($1) order by company_domain").bind(leads.iter().map(|l| l.id).collect::<Vec<_>>()).fetch_all(&db).await.unwrap();
-        let signals = company_signals(&ctx, &leads.iter().collect::<Vec<_>>()).await.unwrap();
-        let today = chrono::Utc::now().date_naive();
-        let filed = today - chrono::Duration::days(41);
-        let when = crate::signals::short_date(filed, today);
-        // The filing leads over the newer launch, since money is the stronger opener.
-        assert_eq!(
-            lead_brief(&leads[0], &signals)["news"],
-            serde_json::json!({"what": format!("Raised $12M (SEC filing, {when})"), "title": "Acme Robotics, Inc.", "date": filed.to_string(),
-                               "source": "an SEC Form D filing"})
-        );
-        assert!(lead_brief(&leads[1], &signals).get("news").is_none(), "old.example's post is past 90 days");
-        assert!(lead_brief(&leads[2], &signals).get("news").is_none());
-        let profile = crate::agent::explore::Profile::default();
-        let project = sqlx::query_as("select * from projects where id = $1").bind(c.project).fetch_one(&db).await.unwrap();
-        let prompt = super::initial_prompt(&project, &profile, None, None, &super::WriterSettings::default(), "", "", ENGLISH);
-        assert!(prompt.contains("A lead's \"news\"") && prompt.contains("keep the amount as given"), "{prompt}");
-    }
-
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn a_lead_from_a_job_change_brings_its_history(db: PgPool) {
-        let c = seed(&db, 0).await;
-        let ctx = ctx(&db, c.project).await;
-        let leads = add_leads(&db, &c, 2).await;
-        let watched: Uuid = sqlx::query_scalar(
-            "insert into watched_people (project_id, relationship, full_name, linkedin_key, company_name) values ($1, 'booked', 'Dana', 'dana', 'Acme')
-             returning id",
-        )
-        .bind(c.project)
-        .fetch_one(&db)
-        .await
-        .unwrap();
-        sqlx::query("insert into job_changes (project_id, watched_id, old_company, new_company, move_number, new_title, new_lead_id) values ($1, $2, 'Acme', 'Brightline', 1, 'VP Sales', $3)")
-            .bind(c.project)
-            .bind(watched)
-            .bind(leads[0].id)
-            .execute(&db)
-            .await
-            .unwrap();
-        let signals = company_signals(&ctx, &leads.iter().collect::<Vec<_>>()).await.unwrap();
-        let history = serde_json::json!({ "previous_company": "Acme", "what_they_did_there": "booked a meeting with us", "new_role": "VP Sales" });
-        assert_eq!(lead_brief(&leads[0], &signals)["history"], history);
-        assert!(lead_brief(&leads[1], &signals).get("history").is_none());
-        // The writer is told to open with it plainly.
-        let profile = crate::agent::explore::Profile::default();
-        let project = sqlx::query_as("select * from projects where id = $1").bind(c.project).fetch_one(&db).await.unwrap();
-        let prompt = super::initial_prompt(&project, &profile, None, None, &super::WriterSettings::default(), "", "", ENGLISH);
-        assert!(prompt.contains("A lead's \"history\" means they already know us") && prompt.contains("Never say how we noticed the move"), "{prompt}");
-    }
-
-    #[test]
-    fn briefs_carry_the_two_strongest_reasons_for_the_lead() {
-        let mut lead = crate::twilio::tests::test_lead();
-        let reason = |text: &str, kind: &str| crate::score::Reason { text: text.into(), kind: kind.into() };
-        lead.score_reasons = sqlx::types::Json(vec![
-            reason("Hiring 2 SDRs", "intent"),
-            reason("51-200 employees", "fit"),
-            reason("Based in GB", "fit"),
-            reason("Uses a competitor: Outreach", "against"),
-        ]);
-        let brief = lead_brief(&lead, &Default::default());
-        assert_eq!(brief["why_now"], serde_json::json!(["Hiring 2 SDRs", "51-200 employees"]));
-        lead.score_reasons = sqlx::types::Json(vec![reason("Uses a competitor: Outreach", "against")]);
-        assert!(lead_brief(&lead, &Default::default()).get("why_now").is_none());
     }
 
     /// Leads with these ids, P1 and so on in order, at Delta. In my_copy's pinned split 6 and 15 get the AI email and 1 to 5 don't.

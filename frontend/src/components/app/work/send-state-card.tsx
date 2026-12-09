@@ -1,6 +1,6 @@
 "use client";
 
-import { Bot, CalendarClock, Clock, FileCheck2, Hourglass, Inbox, Mailbox, Pause, Send } from "lucide-react";
+import { CalendarClock, Clock, FileCheck2, Hourglass, Inbox, Mailbox, Pause, Send } from "lucide-react";
 import useSWR from "swr";
 import { LinkButton } from "@/components/ui/button";
 import { Card } from "@/components/ui/misc";
@@ -53,11 +53,6 @@ const VIEWS: Partial<Record<SendStateName, (s: SendState, projectId: string) => 
     icon: <Hourglass className="size-4 text-amber-700" />,
     text: "The project reached its monthly cap, so new emails wait for the 1st or a higher cap.",
     fix: { label: "Change cap", href: `/app/p/${p}/daily-limit` },
-  }),
-  lead_cap_reached: (_, p) => ({
-    icon: <Bot className="size-4 text-amber-700" />,
-    text: "Autopilot emailed this month's cap of new leads, so first emails wait for the 1st. Follow-ups still go out.",
-    fix: { label: "Change cap", href: `/app/p/${p}/autopilot` },
   }),
   daily_limit_reached: (s, p) => ({
     icon: <Hourglass className="size-4 text-amber-700" />,

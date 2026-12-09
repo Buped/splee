@@ -353,7 +353,7 @@ mod tests {
     #[ignore = "needs Postgres"]
     async fn warmup_emails_never_reach_the_inbox_or_the_classifier(db: PgPool) {
         let cfg = Config { app_secret: String::new(), ..Config::test() };
-        let state = AppState { db: db.clone(), cfg: Arc::new(cfg), events: tokio::sync::broadcast::channel(1).0, rate_limits: Default::default() };
+        let state = AppState { db: db.clone(), cfg: Arc::new(cfg), events: tokio::sync::broadcast::channel(1).0 };
         let org: Uuid = sqlx::query_scalar("insert into organizations (name) values ('Test') returning id").fetch_one(&db).await.unwrap();
         let project: Uuid =
             sqlx::query_scalar("insert into projects (org_id, name) values ($1, 'Test') returning id").bind(org).fetch_one(&db).await.unwrap();
@@ -421,7 +421,7 @@ mod tests {
     #[sqlx::test]
     #[ignore = "needs Postgres"]
     async fn a_reply_keeps_who_it_copied_in_and_its_files(db: PgPool) {
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let org: Uuid = sqlx::query_scalar("insert into organizations (name) values ('Test') returning id").fetch_one(&db).await.unwrap();
         let project: Uuid =
             sqlx::query_scalar("insert into projects (org_id, name) values ($1, 'Test') returning id").bind(org).fetch_one(&db).await.unwrap();

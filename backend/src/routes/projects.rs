@@ -3,13 +3,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use super::auth::ClaimBody;
 use super::{settings, util_input};
 use crate::agent::{self, kind};
-use crate::audit::{self, Target, Who};
 use crate::auth::Auth;
 use crate::error::{AppError, AppResult};
 use crate::models::{AgentRun, Project, ProjectSettings};
@@ -18,43 +16,12 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/projects", get(list).post(create))
-        .route("/projects/claim", post(claim_signed_in))
         .route("/projects/{id}", get(detail).patch(update).delete(remove))
         .route("/projects/{id}/research", post(research))
         .route("/projects/{id}/runs", get(runs))
-        .route("/projects/{id}/autopilot", get(autopilot))
         .route("/projects/{id}/rewrite-emails", post(rewrite_emails))
         .route("/projects/{id}/start", post(start))
         .route("/projects/{id}/pause", post(pause))
-}
-
-/// Moves an anonymous demo project into an org. Returns false when the token is wrong or it was already claimed.
-pub async fn claim(conn: &mut PgConnection, project_id: Uuid, token: &str, org_id: Uuid, user_id: Uuid) -> AppResult<bool> {
-    let claimed = sqlx::query(
-        "update projects set org_id = $1, created_by = $2, claim_token = null
-         where id = $3 and org_id is null and claim_token = $4",
-    )
-    .bind(org_id)
-    .bind(user_id)
-    .bind(project_id)
-    .bind(token)
-    .execute(&mut *conn)
-    .await?
-    .rows_affected()
-        == 1;
-    if claimed {
-        sqlx::query("insert into project_settings (project_id) values ($1) on conflict do nothing")
-            .bind(project_id)
-            .execute(&mut *conn)
-            .await?;
-        // Demo runs were created without an org. Runs are org-scoped once the project has an owner.
-        sqlx::query("update agent_runs set org_id = $1 where project_id = $2")
-            .bind(org_id)
-            .bind(project_id)
-            .execute(&mut *conn)
-            .await?;
-    }
-    Ok(claimed)
 }
 
 #[derive(Serialize, FromRow)]
@@ -126,15 +93,6 @@ pub(super) async fn insert(db: &PgPool, org_id: Uuid, created_by: Option<Uuid>, 
 
     let run_id = agent::enqueue(db, kind::EXPLORE, Some(project.id), Some(org_id), json!({ "mode": "app" })).await?;
     Ok((project, run_id))
-}
-
-async fn claim_signed_in(State(state): State<AppState>, auth: Auth, Json(body): Json<ClaimBody>) -> AppResult<Json<Project>> {
-    let mut tx = state.db.begin().await?;
-    if !claim(&mut tx, body.project_id, &body.token, auth.org_id, auth.user_id).await? {
-        return Err(AppError::BadRequest("This demo can't be claimed. It may already belong to an account.".into()));
-    }
-    tx.commit().await?;
-    Ok(Json(auth.project(&state.db, body.project_id).await?))
 }
 
 #[derive(Serialize)]
@@ -255,20 +213,9 @@ async fn runs(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -
     Ok(Json(runs))
 }
 
-async fn autopilot(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<crate::autopilot::Status>> {
-    auth.project(&state.db, id).await?;
-    settings::load_or_create(&state.db, id).await?;
-    Ok(Json(crate::autopilot::status(&state.db, id).await?))
-}
-
-/// How the audit log names a project: its name, or its domain before it has one.
-fn label(project: &Project) -> &str {
-    if project.name.is_empty() { project.domain.as_deref().unwrap_or_default() } else { &project.name }
-}
-
 async fn start(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<Value>> {
     let project = auth.project(&state.db, id).await?;
-    start_sending(&state.db, &auth, &project).await?;
+    start_sending(&state.db, auth.org_id, &project).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -280,10 +227,9 @@ pub(super) async fn has_mailbox(db: &PgPool, org_id: Uuid) -> AppResult<bool> {
 }
 
 /// The project's Start sending button. PATCH /v1/projects/{id} with sending true calls it too.
-pub(super) async fn start_sending(db: &PgPool, who: impl Into<Who>, project: &Project) -> AppResult<()> {
-    let who = who.into();
+pub(super) async fn start_sending(db: &PgPool, org_id: Uuid, project: &Project) -> AppResult<()> {
     // The app's toggle offers to connect a mailbox on this 400. The public API checks first and answers 409.
-    if !has_mailbox(db, who.org_id()).await? {
+    if !has_mailbox(db, org_id).await? {
         return Err(AppError::BadRequest(NO_MAILBOX.into()));
     }
     settings::load_or_create(db, project.id).await?;
@@ -291,23 +237,21 @@ pub(super) async fn start_sending(db: &PgPool, who: impl Into<Who>, project: &Pr
     sqlx::query("update project_settings set paused = false where project_id = $1").bind(project.id).execute(&mut *tx).await?;
     sqlx::query("update projects set status = 'active' where id = $1").bind(project.id).execute(&mut *tx).await?;
     tx.commit().await?;
-    audit::record(db, who, "project.started", Target::new("project", project.id, label(project)), json!({})).await;
     Ok(())
 }
 
 async fn pause(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<Value>> {
     let project = auth.project(&state.db, id).await?;
-    pause_sending(&state.db, &auth, &project).await?;
+    pause_sending(&state.db, &project).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 /// The project's Pause sending button. PATCH /v1/projects/{id} with sending false calls it too.
-pub(super) async fn pause_sending(db: &PgPool, who: impl Into<Who>, project: &Project) -> AppResult<()> {
+pub(super) async fn pause_sending(db: &PgPool, project: &Project) -> AppResult<()> {
     let mut tx = db.begin().await?;
     sqlx::query("update project_settings set paused = true where project_id = $1").bind(project.id).execute(&mut *tx).await?;
     sqlx::query("update projects set status = 'paused' where id = $1 and status = 'active'").bind(project.id).execute(&mut *tx).await?;
     tx.commit().await?;
-    audit::record(db, who, "project.paused", Target::new("project", project.id, label(project)), json!({})).await;
     Ok(())
 }
 
@@ -332,12 +276,12 @@ mod tests {
             .fetch_one(&db)
             .await
             .unwrap();
-        let state = AppState { db, cfg: Arc::new(Config::test()), events: tokio::sync::broadcast::channel(16).0, rate_limits: Default::default() };
+        let state = AppState { db, cfg: Arc::new(Config::test()), events: tokio::sync::broadcast::channel(16).0 };
         Seeded { state, org, user, other_org }
     }
 
     fn member(s: &Seeded, org_id: Uuid, role: &str) -> Auth {
-        Auth { user_id: s.user, org_id, role: role.into(), token_hash: String::new() }
+        Auth { user_id: s.user, org_id }
     }
 
     async fn make(s: &Seeded, org: Uuid, body: Value) -> AppResult<Project> {
@@ -458,7 +402,6 @@ mod tests {
         assert!(matches!(detail(State(s.state.clone()), member(&s, s.org, "member"), Path(theirs.id)).await, Err(AppError::NotFound)));
 
         let remove_as = |org: Uuid, role: &str, id: Uuid| remove(State(s.state.clone()), member(&s, org, role), Path(id));
-        assert!(matches!(remove_as(s.org, "member", project.id).await, Err(AppError::Forbidden(_))));
         assert!(matches!(remove_as(s.org, "admin", theirs.id).await, Err(AppError::NotFound)));
         assert_eq!(remove_as(s.org, "admin", project.id).await.unwrap().0, json!({ "ok": true }));
         let left: Vec<Uuid> = sqlx::query_scalar("select id from projects").fetch_all(&s.state.db).await.unwrap();
@@ -583,48 +526,5 @@ mod tests {
         sqlx::query("update project_settings set paused = false where project_id = $1").bind(project.id).execute(&s.state.db).await.unwrap();
         assert_eq!(pause(State(s.state.clone()), owner(), Path(project.id)).await.unwrap().0, json!({ "ok": true }));
         assert_eq!(state_of().await, ("researching".to_string(), true));
-
-        let audit: Vec<(String, Option<Uuid>, String)> =
-            sqlx::query_as("select action, actor_user_id, target_label from audit_events where target_id = $1 order by action").bind(project.id).fetch_all(&s.state.db).await.unwrap();
-        let started_by = (s.user, "northwind.example".to_string());
-        assert_eq!(audit, [
-            ("project.paused".to_string(), Some(started_by.0), started_by.1.clone()),
-            ("project.paused".to_string(), Some(started_by.0), started_by.1.clone()),
-            ("project.started".to_string(), Some(started_by.0), started_by.1),
-        ]);
-    }
-
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn a_demo_project_is_claimed_once_with_its_token(db: PgPool) {
-        let s = seed(db).await;
-        let demo: Uuid = sqlx::query_scalar("insert into projects (domain, name, claim_token) values ('demo.example', 'demo.example', 'secret-token') returning id")
-            .fetch_one(&s.state.db)
-            .await
-            .unwrap();
-        let run = agent::enqueue(&s.state.db, kind::EXPLORE, Some(demo), None, json!({ "mode": "demo" })).await.unwrap();
-        let claim_as = |org: Uuid, token: &str| {
-            let (state, auth) = (s.state.clone(), member(&s, org, "owner"));
-            let body = ClaimBody { project_id: demo, token: token.into() };
-            async move { claim_signed_in(State(state), auth, Json(body)).await.map(|Json(p)| p) }
-        };
-        let cant = "This demo can't be claimed. It may already belong to an account.";
-
-        assert_eq!(refused(claim_as(s.org, "wrong-token").await), cant);
-        let claimed = claim_as(s.org, "secret-token").await.unwrap();
-        assert_eq!((claimed.org_id, claimed.created_by), (Some(s.org), Some(s.user)));
-        let (token, run_org, settings): (Option<String>, Option<Uuid>, i64) = sqlx::query_as(
-            "select p.claim_token, (select org_id from agent_runs where id = $2), (select count(*) from project_settings where project_id = p.id)
-             from projects p where p.id = $1",
-        )
-        .bind(demo)
-        .bind(run)
-        .fetch_one(&s.state.db)
-        .await
-        .unwrap();
-        assert_eq!((token, run_org, settings), (None, Some(s.org), 1), "its research run moves to the org with it");
-        assert_eq!(refused(claim_as(s.other_org, "secret-token").await), cant, "a claimed demo can't be taken again");
-        let owner: Option<Uuid> = sqlx::query_scalar("select org_id from projects where id = $1").bind(demo).fetch_one(&s.state.db).await.unwrap();
-        assert_eq!(owner, Some(s.org));
     }
 }

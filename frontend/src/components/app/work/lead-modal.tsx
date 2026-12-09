@@ -1,49 +1,31 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Briefcase, CalendarCheck, Eye, ExternalLink, Languages, Link2, Mail, MapPin, MousePointerClick, Pencil, Smartphone, Trash2, UserRoundCheck } from "lucide-react";
+import { Eye, ExternalLink, Languages, Link2, Mail, MapPin, MousePointerClick, Pencil, Smartphone, Trash2 } from "lucide-react";
 import useSWR, { useSWRConfig } from "swr";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Field, Input, Select, Textarea } from "@/components/ui/form";
-import { XIcon } from "@/components/marketing/x-icon";
 import { Address, Avatar, Badge, Favicon, Message, Modal } from "@/components/ui/misc";
 import { api } from "@/lib/api";
 import { LANGUAGE_SOURCES, LANGUAGES, languageName } from "@/lib/languages";
-import type { EmailEvent, EmailMessage, JobChangeFrom, Lead, LeadDetail, LeadStatus } from "@/lib/types";
-import { cn, dateTime, dayTime, timeAgo } from "@/lib/utils";
+import type { EmailEvent, EmailMessage, Lead, LeadDetail, LeadStatus } from "@/lib/types";
+import { cn, dateTime } from "@/lib/utils";
 import { fetcher } from "@/hooks/use-me";
 import { ListSkeleton, LoadError, MicroLabel, toastError } from "./states";
-import { CallCard } from "./calls";
-import { MeetingCard } from "./meetings";
-import { LeadDeal } from "./deal-dialog";
-import { LeadReminders } from "./lead-reminders";
-import { OwnerMenu } from "./owner-menu";
-import { LeadNews } from "./news";
-import { LeadPageLink } from "./lead-page";
-import { BuyingCommitteeCard } from "./committee";
-import { MeetingBriefCard } from "./meeting-brief";
-import { ScoreBar, ScoreReasons } from "./score";
 import { searchCost } from "./email-search";
 import { EmailStatusBadge, LEAD_STATUS } from "./status";
 import { EMAIL_KINDS } from "./email-preview";
 
 export function LeadModal({ leadId, onClose }: { leadId: string | null; onClose: () => void }) {
-  // A colleague picked in the buying committee shows in the same window, until another lead is opened from outside.
-  const [colleague, setColleague] = useState<{ from: string; id: string } | null>(null);
-  const shown = colleague && colleague.from === leadId ? colleague.id : leadId;
-  const close = () => {
-    setColleague(null);
-    onClose();
-  };
   return (
-    <Modal open={!!leadId} onClose={close} className="max-w-2xl">
-      {leadId && shown && <LeadBody key={shown} leadId={shown} onClose={close} openLead={(id) => setColleague({ from: leadId, id })} />}
+    <Modal open={!!leadId} onClose={onClose} className="max-w-2xl">
+      {leadId && <LeadBody key={leadId} leadId={leadId} onClose={onClose} />}
     </Modal>
   );
 }
 
-function LeadBody({ leadId, onClose, openLead }: { leadId: string; onClose: () => void; openLead: (id: string) => void }) {
+function LeadBody({ leadId, onClose }: { leadId: string; onClose: () => void }) {
   const { mutate: mutateAll } = useSWRConfig();
   const { data: lead, error, mutate } = useSWR<LeadDetail>(`/leads/${leadId}`, fetcher);
   const [removing, setRemoving] = useState(false);
@@ -51,8 +33,6 @@ function LeadBody({ leadId, onClose, openLead }: { leadId: string; onClose: () =
   // Editing and deleting replace the whole window's content, which dropped keyboard focus on the page. Coming back, the
   // button that opened them takes it again.
   const [back, setBack] = useState<"edit" | "remove" | null>(null);
-  const meetingPassed = usePassed(lead?.meeting_at ?? null);
-  const [markingMissed, setMarkingMissed] = useState(false);
 
   if (error) return <LoadError error={error} retry={() => mutate()} />;
   if (!lead) return <ListSkeleton rows={5} />;
@@ -73,32 +53,6 @@ function LeadBody({ leadId, onClose, openLead }: { leadId: string; onClose: () =
       toastError(e);
     }
   };
-
-  const setOwner = async (owner_id: string | null) => {
-    try {
-      await mutate(api<LeadDetail>(`/leads/${leadId}/owner`, { method: "PUT", body: { owner_id } }), {
-        optimisticData: { ...lead, owner_id },
-        revalidate: false,
-      });
-      mutateAll((k) => typeof k === "string" && (k.includes("/leads") || k.startsWith("/inbox") || k.startsWith("/pipeline")));
-    } catch (e) {
-      toastError(e);
-    }
-  };
-
-  const markMissed = async () => {
-    setMarkingMissed(true);
-    try {
-      await mutate(api<LeadDetail>(`/leads/${leadId}/no-show`, { method: "POST" }), { revalidate: false });
-      mutateAll((k) => typeof k === "string" && (k.includes("/leads") || k.startsWith("/pipeline") || k.startsWith("/emails")));
-      toast.success(lead.email ? "Back to Hot. An email offering another time is being written for your approval." : "Back to Hot");
-    } catch (e) {
-      toastError(e);
-    } finally {
-      setMarkingMissed(false);
-    }
-  };
-  const missed = lead.status === "meeting_booked" && meetingPassed;
 
   if (editing) {
     return (
@@ -156,7 +110,6 @@ function LeadBody({ leadId, onClose, openLead }: { leadId: string; onClose: () =
             </option>
           ))}
         </Select>
-        <OwnerMenu ownerId={lead.owner_id} ownerName={lead.owner_name} onPick={setOwner} className="max-sm:grow" />
         {/* The campaign and source wrap together too, so the source never sits alone under the status. On phones the status stretches to fill the row they leave. */}
         {/* max-w-full on both, so a long campaign name truncates instead of running out of the window on a phone. */}
         <div className="flex max-w-full flex-wrap gap-2">
@@ -165,7 +118,7 @@ function LeadBody({ leadId, onClose, openLead }: { leadId: string; onClose: () =
               <span className="truncate">{lead.segment_name}</span>
             </Badge>
           )}
-          <Badge className="capitalize">{lead.source === "linkedin" ? "LinkedIn" : lead.source === "google_maps" ? "Google Maps" : lead.source}</Badge>
+          <Badge className="capitalize">{lead.source === "linkedin" ? "LinkedIn" : lead.source}</Badge>
         </div>
         {/* Edit and Delete wrap together, so Delete never sits alone on a row. On phones they share a row of their own. */}
         <div className="ml-auto flex gap-1 max-sm:basis-full max-sm:[&>*]:flex-1">
@@ -209,7 +162,7 @@ function LeadBody({ leadId, onClose, openLead }: { leadId: string; onClose: () =
           </Detail>
         )}
         {lead.x_url && (
-          <Detail label="X" icon={<XIcon className="size-3.5" />}>
+          <Detail label="X" icon={<Link2 className="size-3.5" />}>
             <a href={lead.x_url} target="_blank" rel="noreferrer" className="hover:underline">
               X profile
             </a>
@@ -233,50 +186,11 @@ function LeadBody({ leadId, onClose, openLead }: { leadId: string; onClose: () =
             {LANGUAGE_SOURCES[lead.effective_language_source]}. Campaigns set to each lead&apos;s language write to them in it.
           </p>
         </Detail>
-        {lead.meeting_at && (
-          <Detail label="Meeting" icon={<CalendarCheck className="size-3.5" />} wide={missed}>
-            Meeting on {dayTime(lead.meeting_at)}
-            {missed && (
-              <Button size="sm" variant="outline" className="mt-1.5 flex" onClick={markMissed} disabled={markingMissed}>
-                They didn&apos;t show
-              </Button>
-            )}
-          </Detail>
-        )}
       </dl>
-
-      {lead.job_change && <JobChangeNote change={lead.job_change} />}
-
-      {(lead.meeting_at || lead.status === "hot" || lead.status === "meeting_booked") && (
-        <MeetingBriefCard leadId={lead.id} meetingAt={lead.meeting_at} />
-      )}
-
-      {lead.company_domain && (
-        <BuyingCommitteeCard leadId={lead.id} company={lead.company_name || lead.company_domain} campaign={lead.segment_name} openLead={openLead} />
-      )}
-
-      <div>
-        <MicroLabel className="mb-2">Score</MicroLabel>
-        <div className="mb-2 flex items-center gap-3" title={`Fit ${lead.score_fit} of 50, intent ${lead.score_intent} of 50`}>
-          <span className="text-lg font-semibold tabular-nums">{lead.score}</span>
-          <ScoreBar fit={lead.score_fit} intent={lead.score_intent} className="w-24" />
-        </div>
-        <ScoreReasons item={lead} />
-      </div>
-
-      <div className="text-sm">
-        <MicroLabel className="mb-2">Deal</MicroLabel>
-        <LeadDeal leadId={lead.id} deal={lead.deal} onChange={() => mutate()} />
-      </div>
 
       <div>
         <MicroLabel className="mb-2">Notes</MicroLabel>
         <LeadNotes key={lead.id} lead={lead} onSaved={() => mutateAll((k) => typeof k === "string" && (k.includes("/leads") || k.startsWith("/inbox")))} />
-      </div>
-
-      <div>
-        <MicroLabel className="mb-2">Reminders</MicroLabel>
-        <LeadReminders leadId={lead.id} />
       </div>
 
       {(lead.personalization.hook || !!lead.personalization.facts?.length || lead.company?.fit_reason) && (
@@ -293,63 +207,6 @@ function LeadBody({ leadId, onClose, openLead }: { leadId: string; onClose: () =
           {lead.company?.fit_reason && <p className="mt-2 text-sm text-muted-foreground">Why this company: {lead.company.fit_reason}</p>}
         </div>
       )}
-
-      {lead.hiring.length > 0 && (
-        <div>
-          <MicroLabel className="mb-2">Hiring</MicroLabel>
-          <ul className="flex flex-col gap-1.5 text-sm">
-            {lead.hiring.map((post) => (
-              <li key={post.url} className="flex min-w-0 items-center gap-2">
-                <Briefcase className="size-3.5 shrink-0 text-sky-700" />
-                <a href={post.url} target="_blank" rel="noreferrer" className="inline-flex min-w-0 items-center gap-1 hover:underline">
-                  <span className="truncate">{post.title}</span> <ExternalLink className="size-3 shrink-0" />
-                </a>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {lead.news.length > 0 && (
-        <div>
-          <MicroLabel className="mb-2">Company news</MicroLabel>
-          <LeadNews news={lead.news} />
-        </div>
-      )}
-
-      {lead.meetings.length > 0 && (
-        <div>
-          <MicroLabel className="mb-2">Meetings</MicroLabel>
-          <ol className="flex flex-col gap-2">
-            {lead.meetings.map((m) => (
-              <li key={m.id}>
-                <MeetingCard
-                  meeting={m}
-                  onChange={() => {
-                    mutate();
-                    mutateAll((k) => typeof k === "string" && k.startsWith("/pipeline"));
-                  }}
-                />
-              </li>
-            ))}
-          </ol>
-        </div>
-      )}
-
-      {lead.calls.length > 0 && (
-        <div>
-          <MicroLabel className="mb-2">Calls</MicroLabel>
-          <ol className="flex flex-col gap-2">
-            {lead.calls.map((c) => (
-              <li key={c.id}>
-                <CallCard call={c} />
-              </li>
-            ))}
-          </ol>
-        </div>
-      )}
-
-      <LeadPageLink leadId={lead.id} />
 
       <div>
         <MicroLabel className="mb-2">Emails</MicroLabel>
@@ -472,7 +329,7 @@ function RemoveLead({ lead, onCancel, onRemoved }: { lead: LeadDetail; onCancel:
     <div className="flex flex-col gap-5">
       <div className="pr-6">
         <p className="text-lg font-semibold">Delete {name}?</p>
-        <p className="mt-1 text-sm text-muted-foreground">Their emails, notes and webhook history go too. You can&apos;t undo this.</p>
+        <p className="mt-1 text-sm text-muted-foreground">Their emails and notes go too. You can&apos;t undo this.</p>
       </div>
       {lead.email && (
         <label className="flex items-start gap-2.5 rounded-lg border border-border px-3 py-2.5">
@@ -498,7 +355,7 @@ function RemoveLead({ lead, onCancel, onRemoved }: { lead: LeadDetail; onCancel:
   );
 }
 
-/** Your team's own notes on a lead. Saves when you leave the box. */
+/** Your notes on a lead. Saves when you leave the box. */
 export function LeadNotes({ lead, onSaved }: { lead: Lead; onSaved: () => unknown }) {
   const [notes, setNotes] = useState(lead.notes);
   // What the box last loaded or saved. Text that differs from it is an edit you haven't saved yet.
@@ -550,49 +407,13 @@ export function LeadNotes({ lead, onSaved }: { lead: Lead; onSaved: () => unknow
       // Escape closes the lead window without blurring the box first, so save before it goes.
       onKeyDown={(e) => e.key === "Escape" && save()}
       aria-label="Notes"
-      placeholder="Add a note for your team"
+      placeholder="Add a note"
       className="max-h-[calc(6lh+1.125rem)] min-h-[calc(1lh+1.125rem)] resize-none field-sizing-content"
     />
   );
 }
 
-/** `wide` is for the email: it takes the whole row and wraps rather than being cut off, since it's the one detail people copy. */
-/** One row of the details list. The icon is the term on screen; screen readers get the label instead. */
-const DID_THERE: Record<JobChangeFrom["relationship"], string> = {
-  won: "They bought from you there",
-  booked: "They booked a meeting with you there",
-  hot: "They replied to you with interest there",
-};
-
-/** Where a lead from a job change was before. The email writer gets the same history and can open with it. */
-function JobChangeNote({ change }: { change: JobChangeFrom }) {
-  return (
-    <div className="flex gap-3 rounded-xl bg-muted p-4 text-sm">
-      <UserRoundCheck className="mt-0.5 size-4 shrink-0 text-emerald-700" />
-      <div className="min-w-0">
-        <MicroLabel className="mb-1">Job change</MicroLabel>
-        <p className="text-pretty">
-          Moved here from {change.old_company || "their last company"}, seen {timeAgo(change.seen_at)}. {DID_THERE[change.relationship]}, so the
-          first email can mention it.
-        </p>
-      </div>
-    </div>
-  );
-}
-
-/** Whether `at` has passed, turning true at that moment while the window stays open. */
-function usePassed(at: string | null): boolean {
-  const [now, setNow] = useState(Date.now);
-  const when = at ? new Date(at).getTime() : null;
-  useEffect(() => {
-    if (when === null || when <= now) return;
-    // setTimeout can't wait longer than about 24.8 days. It wakes then and waits again.
-    const t = setTimeout(() => setNow(Date.now()), Math.min(when - Date.now(), 2 ** 31 - 1));
-    return () => clearTimeout(t);
-  }, [when, now]);
-  return when !== null && when <= now;
-}
-
+/** `wide` is for the email: it takes the whole row and wraps rather than being cut off, since it's the one detail people copy. One row of the details list. The icon is the term on screen; screen readers get the label instead. */
 function Detail({ label, icon, wide, children }: { label: string; icon: React.ReactNode; wide?: boolean; children: React.ReactNode }) {
   return (
     <div className={cn("flex min-w-0 items-start gap-2", wide && "sm:col-span-2")}>

@@ -1,7 +1,7 @@
 import type { BadgeTone } from "@/components/ui/misc";
-import type { Mailbox, SignInProvider, WarmupHealth } from "./types";
+import type { Mailbox, MailFamily, WarmupHealth } from "./types";
 
-export const SIGN_IN_LABEL: Record<SignInProvider, string> = { google: "Google", microsoft: "Microsoft" };
+export const FAMILY_LABEL: Record<MailFamily, string> = { google: "Google", microsoft: "Microsoft" };
 
 /**
  * Past about 5% bounced, mailbox providers start sending a domain's mail to spam. Under 20 leads a single bounce
@@ -11,17 +11,16 @@ export function bouncing(emailed: number, bounced: number): boolean {
   return emailed >= 20 && bounced / emailed > 0.05;
 }
 
-const FAMILY_HOSTS: Record<SignInProvider, string[]> = {
+const FAMILY_HOSTS: Record<MailFamily, string[]> = {
   google: ["google.com", "googlemail.com", "gmail.com"],
   microsoft: ["outlook.com", "office365.com", "mx.microsoft"],
 };
 
 /** Whose servers send for `m`, or null for any other provider. Keep in sync with mailbox_family in backend/src/mail/providers.rs. */
-export function mailboxFamily(m: Mailbox): SignInProvider | null {
-  if (m.provider !== "password") return m.provider;
+export function mailboxFamily(m: Mailbox): MailFamily | null {
   const host = m.smtp_host.trim().replace(/\.$/, "").toLowerCase();
   const under = (d: string) => host === d || host.endsWith(`.${d}`);
-  return (Object.keys(FAMILY_HOSTS) as SignInProvider[]).find((f) => FAMILY_HOSTS[f].some(under)) ?? null;
+  return (Object.keys(FAMILY_HOSTS) as MailFamily[]).find((f) => FAMILY_HOSTS[f].some(under)) ?? null;
 }
 
 /** "15%", rounded like MailboxStats::bounce_percent in the digest. */

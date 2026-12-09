@@ -1,18 +1,16 @@
 "use client";
 
 import { use, useState } from "react";
-import { ChartLine, Share2 } from "lucide-react";
+import { ChartLine } from "lucide-react";
 import useSWR from "swr";
 import { PageBody, PageHeader } from "@/components/app/page-header";
 import { AnalyticsView, rangeText } from "@/components/app/work/analytics-view";
-import { ShareReport } from "@/components/app/work/share-report";
 import { LoadError } from "@/components/app/work/states";
-import { Button } from "@/components/ui/button";
 import { Input, Select } from "@/components/ui/form";
 import { Card, EmptyState } from "@/components/ui/misc";
 import { fetcher } from "@/hooks/use-me";
 import type { Analytics, Mailbox, ProjectDetail, SegmentWithStats } from "@/lib/types";
-import { cn, plural, zoneName } from "@/lib/utils";
+import { cn, zoneName } from "@/lib/utils";
 
 const PRESETS = [
   { days: 7, label: "7 days" },
@@ -47,7 +45,6 @@ export default function AnalyticsPage({ params }: PageProps<"/app/p/[projectId]/
   const [range, setRange] = useState<Range>({ days: 30 });
   const [segmentId, setSegmentId] = useState("");
   const [mailboxId, setMailboxId] = useState("");
-  const [sharing, setSharing] = useState(false);
 
   const timezone = detail?.settings.timezone;
   const end = timezone && today(timezone);
@@ -62,20 +59,14 @@ export default function AnalyticsPage({ params }: PageProps<"/app/p/[projectId]/
 
   const filtered = Boolean(segmentId || mailboxId);
   const t = data?.totals;
-  const empty = data && t && t.sent === 0 && t.replies === 0 && t.meetings === 0 && t.deals_won === 0 && t.revenue_cents === 0 && data.channels.every((c) => c.sent === 0);
+  const empty = data && t && t.sent === 0 && t.replies === 0 && data.channels.every((c) => c.sent === 0);
 
   return (
     <>
       <PageHeader
         title="Analytics"
         description="Which campaigns, mailboxes, follow-ups and send times get replies, next to the period before."
-        actions={
-          <Button variant="outline" onClick={() => setSharing(true)} disabled={!detail}>
-            <Share2 className="size-4" /> Share with a client
-          </Button>
-        }
       />
-      {detail && <ShareReport open={sharing} onClose={() => setSharing(false)} project={detail} />}
       <PageBody className="flex flex-col gap-4">
         <div className="flex flex-wrap items-end gap-3">
           <div className="grid w-full grid-cols-5 gap-0.5 rounded-lg bg-black/[0.05] p-0.5 sm:flex sm:w-auto" role="group" aria-label="Date range">
@@ -120,8 +111,6 @@ export default function AnalyticsPage({ params }: PageProps<"/app/p/[projectId]/
           data && (
             <p className="-mt-1 text-xs text-muted-foreground">
               {rangeText(data.from, data.to)}, compared with {rangeText(data.previous_from, data.previous_to)}. Days are in {zoneName(data.timezone)}.
-              {data.ignored_payments > 0 &&
-                ` Revenue is in ${data.currency}, so ${plural(data.ignored_payments, "payment")} in ${data.ignored_currencies.join(" and ")} ${data.ignored_payments === 1 ? "is" : "are"} left out.`}
             </p>
           )
         )}

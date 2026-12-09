@@ -53,7 +53,7 @@ export default function SavedRepliesPage() {
           ) : data.length === 0 ? (
             <Card>
               <EmptyState icon={<MessageSquareText className="size-6" />} title="No saved replies yet">
-                Add your pricing, a meeting link or a polite no below.
+                Add your pricing, a calendar link or a polite no below.
               </EmptyState>
             </Card>
           ) : (

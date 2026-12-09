@@ -5,13 +5,11 @@ pub mod dns;
 pub(crate) mod imap;
 pub(crate) mod inbound;
 mod notify;
-pub mod oauth;
 pub mod providers;
 pub(crate) mod sender;
 pub(crate) mod smtp;
 pub mod warmup;
 
-pub use notify::notify_team;
 pub use sender::{day_start, SendHours};
 
 use std::time::Duration;
@@ -24,7 +22,7 @@ use crate::state::AppState;
 pub fn spawn_workers(state: AppState) {
     let s = state.clone();
     if !s.cfg.sending_enabled {
-        tracing::warn!("SENDING_ENABLED=false: approved emails, follow-ups, auto-replies, warmup emails, LinkedIn steps, texts, call steps, social posts, client reports and booking reminders wait");
+        tracing::warn!("SENDING_ENABLED=false: approved emails, follow-ups, auto-replies and warmup emails wait");
     } else {
         tokio::spawn(async move {
             // A send that was interrupted by a restart never got its SMTP answer. Try it again.
@@ -38,46 +36,14 @@ pub fn spawn_workers(state: AppState) {
         tokio::spawn(async move { every(Duration::from_secs(60), || sender::recheck_mailboxes(&s), "mailbox recheck").await });
         let s = state.clone();
         tokio::spawn(async move { every(Duration::from_secs(60), || warmup::tick(&s), "warmup").await });
-        // Every 10 minutes, one step per project, which keeps the profile lookups under LinkedIn's daily limit too.
-        let s = state.clone();
-        tokio::spawn(async move { every(Duration::from_secs(600), || crate::unipile::tick(&s), "linkedin sender").await });
-        let s = state.clone();
-        tokio::spawn(async move {
-            // Unlike an email, a text cut off by a restart may have reached Twilio, so it isn't sent again.
-            let why = "Splee restarted while sending this, so it may or may not have gone out";
-            if let Err(e) = sqlx::query("update text_messages set status = 'failed', error = $1 where status = 'sending'").bind(why).execute(&s.db).await {
-                tracing::error!(error = ?e, "could not settle interrupted texts");
-            }
-            every(Duration::from_secs(60), || crate::twilio::tick(&s), "text sender").await;
-        });
-        let s = state.clone();
-        tokio::spawn(async move { every(Duration::from_secs(60), || crate::calls::tick(&s), "call steps").await });
-        // One post per account a tick, so 15 approved posts go out over a couple of hours.
-        let s = state.clone();
-        tokio::spawn(async move { every(Duration::from_secs(600), || crate::social::tick(&s), "social poster").await });
-        let s = state.clone();
-        tokio::spawn(async move { every(Duration::from_secs(600), || crate::social_channels::poll(&s), "discord and telegram reader").await });
-        // Client reports go to people outside the team, so they wait with the rest of the sending, as do booking reminders.
-        let s = state.clone();
-        tokio::spawn(async move { every(Duration::from_secs(900), || crate::reports::email::tick(&s), "client reports").await });
-        let s = state.clone();
-        tokio::spawn(async move { every(Duration::from_secs(60), || crate::booking::remind_due(&s), "booking reminders").await });
     }
     let s = state.clone();
     tokio::spawn(async move { every(Duration::from_secs(60), || inbound::tick(&s), "imap poller").await });
     let s = state.clone();
     tokio::spawn(async move { every(Duration::from_secs(3600), || sender::optimize(&s.db), "optimizer").await });
-    let s = state.clone();
-    tokio::spawn(async move { every(Duration::from_secs(600), || crate::autopilot::tick(&s), "autopilot").await });
     // Starting a campaign only approves its emails, so it runs with sending off too, and the sender holds them.
     let s = state.clone();
     tokio::spawn(async move { every(Duration::from_secs(60), || crate::routes::segments::run_scheduled(&s.db), "scheduled campaign starts and pauses").await });
-    let s = state.clone();
-    tokio::spawn(async move { every(Duration::from_secs(60), || crate::hooks::announce_due_reminders(&s), "reminder alerts").await });
-    let s = state.clone();
-    tokio::spawn(async move { every(Duration::from_secs(900), || crate::push::approval_digests(&s), "approval pushes").await });
-    let s = state.clone();
-    tokio::spawn(async move { every(Duration::from_secs(60), || crate::rest_hooks::post_new_leads(&s), "new lead hooks").await });
     let s = state.clone();
     tokio::spawn(async move { every(Duration::from_secs(600), || crate::tracking::recheck_hosts(&s), "tracking hosts").await });
     // Checked every 15 minutes so the 08:00 UTC window is never skipped. notification_log prevents doubles.
@@ -117,11 +83,6 @@ pub async fn check_dns(domain: &str, dkim_selector: Option<&str>) -> anyhow::Res
 /// Returns Ok(false) when the org has no active mailbox.
 pub async fn send_system_email(state: &AppState, org_id: Uuid, to: &str, subject: &str, body: &str) -> anyhow::Result<bool> {
     send_system(state, org_id, to, subject, body, None, None).await
-}
-
-/// send_system_email with an HTML version and a List-Unsubscribe header, for the client reports.
-pub async fn send_system_html(state: &AppState, org_id: Uuid, to: &str, subject: &str, text: &str, html: &str, unsubscribe_url: &str) -> anyhow::Result<bool> {
-    send_system(state, org_id, to, subject, text, Some(html), Some(unsubscribe_url)).await
 }
 
 async fn send_system(
@@ -175,17 +136,13 @@ pub async fn send_from(
     Ok(())
 }
 
-/// A calendar invite or cancellation from `mb`. See smtp::build_invite.
-pub async fn send_invite(state: &AppState, mb: &Mailbox, to: (&str, &str), subject: &str, body: &str, ics: &str, method: &str) -> anyhow::Result<()> {
-    let message = smtp::build_invite(mb, to.0, to.1, subject, body, ics, method)?;
-    smtp::send(&smtp::transport(state, mb).await?, message).await?;
-    Ok(())
-}
-
 /// An email as its lead would get it, sent to `to` from the org's first active mailbox. Returns false without one.
 /// The footer's unsubscribe link goes nowhere, so clicking it in the test can't unsubscribe the real lead.
 pub async fn send_test(state: &AppState, org_id: Uuid, to: &str, email: &EmailMessage, subject: &str, body: &str) -> anyhow::Result<bool> {
-    let body = sender::with_footer(&email.kind, body, &format!("{}/unsubscribe/test", state.cfg.public_url), &email.language);
+    let body = match state.cfg.unsubscribe_reply.as_deref() {
+        Some(line) => sender::with_reply_footer(&email.kind, body, line),
+        None => sender::with_footer(&email.kind, body, &format!("{}/unsubscribe/test", state.cfg.public_url), &email.language),
+    };
     send_system_email(state, org_id, to, subject, &body).await
 }
 
@@ -233,8 +190,8 @@ pub async fn suppressed_among(db: &sqlx::PgPool, org_id: Uuid, project_id: Uuid,
 /// Takes a lead's unsent LinkedIn steps off the to-do list, for a reply or a suppression. $1 is the lead.
 pub const STOP_LINKEDIN: &str = "update linkedin_messages set status = 'skipped' where lead_id = $1 and status = 'todo'";
 
-/// Cancels what's still to go out in a lead's sequence: unsent first emails and follow-ups, LinkedIn steps, texts and call
-/// steps. `why` is shown on the emails, texts and calls.
+/// Cancels what's still to go out in a lead's sequence: unsent first emails and follow-ups and LinkedIn steps. `why` is
+/// shown on the emails.
 pub async fn end_sequence(conn: &mut sqlx::PgConnection, lead_id: Uuid, why: &str) -> sqlx::Result<()> {
     sqlx::query(
         "update email_messages set status = 'cancelled', error = $2
@@ -245,8 +202,6 @@ pub async fn end_sequence(conn: &mut sqlx::PgConnection, lead_id: Uuid, why: &st
     .execute(&mut *conn)
     .await?;
     sqlx::query(STOP_LINKEDIN).bind(lead_id).execute(&mut *conn).await?;
-    sqlx::query(crate::twilio::STOP_TEXTS).bind(lead_id).bind(why).execute(&mut *conn).await?;
-    sqlx::query(crate::calls::STOP_SEQUENCE_CALLS).bind(lead_id).bind(why).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -285,12 +240,11 @@ pub async fn stop_colleagues(conn: &mut sqlx::PgConnection, lead: &Lead) -> sqlx
     Ok(colleagues.len())
 }
 
-/// Stops all outreach to a lead: sets its status, suppresses the address for the org and cancels unsent emails, LinkedIn
-/// steps and texts.
+/// Stops all outreach to a lead: sets its status, suppresses the address for the org and cancels unsent emails and LinkedIn
+/// steps.
 pub async fn suppress_lead(state: &AppState, lead: &Lead, org_id: Option<Uuid>, status: &str, reason: &str) -> sqlx::Result<()> {
     let mut tx = state.db.begin().await?;
-    // Only a lead this changes gets a webhook event, so an unsubscribe link clicked twice sends one.
-    let changed = sqlx::query("update leads set status = $2 where id = $1 and status <> $2").bind(lead.id).bind(status).execute(&mut *tx).await?;
+    sqlx::query("update leads set status = $2 where id = $1 and status <> $2").bind(lead.id).bind(status).execute(&mut *tx).await?;
     if let (Some(org_id), Some(email)) = (org_id, &lead.email) {
         sqlx::query("insert into suppressions (org_id, value, kind, reason) values ($1, $2, 'email', $3) on conflict (org_id, value) do nothing")
             .bind(org_id)
@@ -308,21 +262,7 @@ pub async fn suppress_lead(state: &AppState, lead: &Lead, org_id: Option<Uuid>, 
     .execute(&mut *tx)
     .await?;
     sqlx::query(STOP_LINKEDIN).bind(lead.id).execute(&mut *tx).await?;
-    sqlx::query("update text_messages set status = 'cancelled', error = $2 where lead_id = $1 and status in ('draft', 'approved')")
-        .bind(lead.id)
-        .bind(format!("Lead {status}"))
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(crate::calls::STOP_CALLS).bind(lead.id).bind(format!("Lead {status}")).execute(&mut *tx).await?;
     tx.commit().await?;
-    let event = match status {
-        "unsubscribed" => Some("lead_unsubscribed"),
-        "bounced" => Some("lead_bounced"),
-        _ => None,
-    };
-    if let Some(event) = event.filter(|_| changed.rows_affected() > 0) {
-        crate::hooks::send_lead_event(state, lead.project_id, event, lead, None).await;
-    }
     Ok(())
 }
 

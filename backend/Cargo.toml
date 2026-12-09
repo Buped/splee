@@ -12,64 +12,46 @@ members = ["vendor/claude-agent-sdk-rs"]
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1.0.104"
-argon2 = "0.5"
 async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
 async-stream = "0.3.6"
 axum = { version = "0.8.9", features = ["macros", "multipart"] }
 axum-extra = { version = "0.12.6", features = ["cookie", "typed-header"] }
 base64 = "0.23.1"
-bech32 = "0.11.1"
 calamine = "0.38.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10"
 claude-agent-sdk-rs = "0.6.4"
 csv = "1.4.0"
 dotenvy = "0.15.7"
-flate2 = "1.1.10"
 futures = "0.3.34"
 hex = "0.4.3"
 hmac = "0.13"
 hickory-resolver = { version = "0.26.3", features = ["tokio"] }
-k256 = { version = "0.14.0", default-features = false, features = ["schnorr", "std"] }
 lettre = { version = "0.11.24", default-features = false, features = ["tokio1", "tokio1-rustls", "builder", "smtp-transport", "hostname", "ring", "rustls-native-certs"] }
 mail-parser = "0.11.9"
 reqwest = { version = "0.13.5", default-features = false, features = ["form", "gzip", "json", "multipart", "rustls"] }
 # P-256 ECDH, ECDSA, HKDF and AES-GCM for browser push (push/mod.rs). Already in the tree through rustls.
-ring = "0.17.14"
-rrule = "0.14.0"
 # Signs the data export's requests to S3-compatible storage (exports/s3.rs). Sans-IO, so reqwest sends them.
-rusty-s3 = "0.11.0"
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-sha1 = "0.11"
 sha2 = "0.11.1"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "uuid", "chrono", "json"] }
 thiserror = "2.0.21"
 time = "0.3.55"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = "0.26.6"
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace", "fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-unicode-segmentation = "1.13.3"
 whatlang = "0.18.0"
 uuid = { version = "1.29.0", features = ["v4", "serde"] }
 zip = { version = "9.5.0", default-features = false }
-quick-xml = "0.42.0"
-pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
 # The QR code for adding a two-factor key to an authenticator app (two_factor.rs). SVG only, so it pulls in nothing else.
-qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
-parquet = { version = "60.1.0", default-features = false, features = ["async", "arrow", "zstd"] }
-arrow-array = "60.1.0"
-bytes = "1.12.1"
 
 [dev-dependencies]
 # Builds the small GeoParquet file the company import tests read.
-arrow-schema = "60.1.0"
 # The fixed signing time of AWS's documented SigV4 example, which rusty-s3 takes as a jiff Timestamp.
-jiff = "0.2"
 
 [patch.crates-io]
 claude-agent-sdk-rs = { path = "vendor/claude-agent-sdk-rs" }

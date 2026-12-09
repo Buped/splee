@@ -23,16 +23,6 @@ export const EMAIL_KINDS: Record<Exclude<EmailRow["kind"], "follow_up">, string>
   auto_reply: "Auto-reply",
   manual_reply: "Manual reply",
   inbound: "Lead's reply",
-  meeting_follow_up: "Meeting follow-up",
-  call_follow_up: "Call follow-up",
-  no_show_follow_up: "No-show follow-up",
-  deal_nudge: "Deal nudge",
-  win_back: "Win-back",
-  expansion: "Expansion",
-  referral_ask: "Referral ask",
-  retention: "Retention",
-  story_ask: "Case study ask",
-  feature_shipped: "Shipped news",
 };
 
 /** How long a draft has before the review window sends it: "in 5h". Under a minute or past, the sender's next pass takes it. */

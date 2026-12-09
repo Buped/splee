@@ -148,55 +148,42 @@ export function RateBar({ rate, best }: { rate: number | null; best: number }) {
 }
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-/** Under this many emails or calls, one reply or pickup swings a slot's rate too far to call it the best time. Fewer calls are
- *  made than emails sent, and more of them connect. */
-const MIN_SENT = { email: 30, call: 10 };
+/** Under this many emails, one reply swings a slot's rate too far to call it the best time. */
+const MIN_SENT = 30;
 
 function hourText(h: number) {
   return `${h % 12 || 12}${h < 12 ? "am" : "pm"}`;
 }
 
-/** What each heatmap counts, and its words. */
-const HEATMAPS = {
-  email: {
-    title: "Reply rate by send time",
-    unit: "emails",
-    did: "replied",
-    none: "Nothing sent",
-    zero: "No replies",
-    scale: "Higher reply rate",
-  },
-  call: {
-    title: "Connect rate by call time",
-    unit: "calls",
-    did: "picked up",
-    none: "No calls",
-    zero: "Nobody picked up",
-    scale: "Higher connect rate",
-  },
+/** What the heatmap counts, and its words. */
+const WORDS = {
+  title: "Reply rate by send time",
+  unit: "emails",
+  did: "replied",
+  none: "Nothing sent",
+  zero: "No replies",
+  scale: "Higher reply rate",
 } as const;
 
 /**
- * Reply rate by the weekday and hour the email went out, or the share of calls someone picked up by when they were made. A
+ * Reply rate by the weekday and hour the email went out. A
  * slot's shade is its rate against the best slot's, so the pattern shows even when every rate is small. Slots with nothing
  * stay blank, which is different from a rate of zero.
  */
 export function Heatmap({
-  kind,
   cells,
   where,
 }: {
-  kind: keyof typeof HEATMAPS;
-  /** `total` emails or calls, `hits` of them replied to or picked up. */
+  /** `total` emails, `hits` of them replied to. */
   cells: { weekday: number; hour: number; total: number; hits: number }[];
   /** The time zone the times are in, as a sentence. */
   where: string;
 }) {
-  const words = HEATMAPS[kind];
+  const words = WORDS;
   const at = new Map(cells.map((c) => [`${c.weekday}-${c.hour}`, c]));
   const rated = cells.filter((c) => c.total > 0);
   const top = Math.max(0, ...rated.map((c) => c.hits / c.total));
-  const best = rated.filter((c) => c.total >= MIN_SENT[kind] && c.hits > 0).sort((a, b) => b.hits / b.total - a.hits / a.total)[0];
+  const best = rated.filter((c) => c.total >= MIN_SENT && c.hits > 0).sort((a, b) => b.hits / b.total - a.hits / a.total)[0];
 
   return (
     <Card className="p-5">

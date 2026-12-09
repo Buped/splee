@@ -334,7 +334,7 @@ mod tests {
         assert!(queued.iter().all(|a| a.status == "queued"));
 
         let started = sqlx::query_as::<_, AgentRun>("update agent_runs set status = 'running' where kind = 'research_companies' returning *").fetch_one(&db).await.unwrap();
-        let ctx = Ctx { state: crate::autopilot::tests::state(db.clone()), run: started, step: AtomicI32::new(0) };
+        let ctx = Ctx { state: crate::state::tests::state(db.clone()), run: started, step: AtomicI32::new(0) };
         super::super::fake::answer_with(ctx.run.id, |_| {
             json!({ "answers": [
                 { "id": "q1", "status": "answered", "answer": "Yes.", "evidence": "Their site lists three hospital clients.", "source_url": "https://smile.example/clients" },

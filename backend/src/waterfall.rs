@@ -1002,7 +1002,7 @@ mod tests {
     }
 
     async fn seed(db: &PgPool, finder: &str, verifier: &str) -> Seeded {
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let org: Uuid = sqlx::query_scalar("insert into organizations (name) values ('Test') returning id").fetch_one(db).await.unwrap();
         let project = add_project(db, org, finder, verifier).await;
         Seeded { state, org, project }
@@ -1474,59 +1474,6 @@ mod tests {
         let ola = find(&s, &url, &reload(&db, &ola).await).await;
         assert_eq!((ola.phone.as_str(), ola.phone_source.as_str()), ("+447700900123", ""));
         assert_eq!(fake.calls(), ["snov ola.io"]);
-    }
-
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn a_mobile_is_found_from_a_linkedin_profile_alone(db: PgPool) {
-        let (url, fake) = serve().await;
-        // Snov.io has no mobiles, so only People Data Labs and RocketReach are asked, in the project's order.
-        let s = seed(&db, "snov,peopledatalabs,rocketreach", "").await;
-        sqlx::query("update projects set company = jsonb_build_object('country_code', 'US') where id = $1").bind(s.project).execute(&db).await.unwrap();
-        let profile = |slug: &str| format!("https://www.linkedin.com/in/{slug}");
-        let mobile = |number: &str| Found { mobile: Some(number.to_string()), ..Found::default() };
-        {
-            let mut book = fake.book();
-            book.people.insert(format!("peopledatalabs {}", profile("sam-lee")), mobile("415.555.0134"));
-            book.people.insert(format!("peopledatalabs {}", profile("kim-ek")), mobile("+1 415 555 0199"));
-            book.people.insert(format!("rocketreach {}", profile("kim-ek")), mobile("+1 202 555 0177"));
-        }
-        let find = |slug: &str| {
-            let query = crate::email_lookups::PhoneQuery { linkedin_url: profile(slug), email: None };
-            let (state, url) = (s.state.clone(), url.clone());
-            async move { TEST_API.scope(url, crate::email_lookups::find_phone(&state, s.org, s.project, &query)).await }
-        };
-        let found = |f: &crate::email_lookups::PhoneFound| (f.status, f.phone.clone().unwrap_or_default(), f.source.clone(), f.note.clone());
-
-        // People Data Labs' local number is read as the project's country's, and RocketReach isn't asked once there's one.
-        let sam = find("sam-lee").await;
-        assert_eq!(found(&sam), ("found", "+14155550134".into(), "People Data Labs".into(), String::new()));
-        assert_eq!(fake.calls(), [format!("peopledatalabs {}", profile("sam-lee"))]);
-
-        // A number on the do-not-contact list is passed over for the next finder's mobile, and when every one is listed none is given.
-        crate::routes::suppressions::insert(&db, s.org, ["+1 415 555 0199"]).await.unwrap();
-        assert_eq!(found(&find("kim-ek").await), ("found", "+12025550177".into(), "RocketReach".into(), String::new()));
-        assert_eq!(fake.calls(), [format!("peopledatalabs {}", profile("kim-ek")), format!("rocketreach {}", profile("kim-ek"))]);
-        crate::routes::suppressions::insert(&db, s.org, ["+1 202 555 0177"]).await.unwrap();
-        let kim = found(&find("kim-ek").await);
-        assert_eq!(kim, ("suppressed", String::new(), "People Data Labs".into(), "+14155550199 is on the do-not-contact list.".into()));
-        fake.calls();
-
-        // Nobody has one: the note names who was asked.
-        let ola = found(&find("ola-berg").await);
-        assert_eq!(ola, ("not_found", String::new(), String::new(), "People Data Labs and RocketReach had no mobile for this profile.".into()));
-
-        // A finder out of credits is paused and named, and the next search doesn't ask it at all.
-        fake.calls();
-        fake.book().broke.push("peopledatalabs");
-        let sam = find("sam-lee").await;
-        assert_eq!((sam.status, sam.source.as_str()), ("not_found", ""), "{sam:?}");
-        assert!(sam.note.starts_with("RocketReach had no mobile for this profile. Skipped People Data Labs: "), "{sam:?}");
-        assert_eq!(fake.calls(), [format!("peopledatalabs {}", profile("sam-lee")), format!("rocketreach {}", profile("sam-lee"))]);
-        let sam = find("sam-lee").await;
-        assert_eq!(fake.calls(), [format!("rocketreach {}", profile("sam-lee"))]);
-        let skipped = "Skipped People Data Labs: it's out of credits or past its rate limit, so it's skipped for now.";
-        assert_eq!(sam.note, format!("RocketReach had no mobile for this profile. {skipped}"));
     }
 
     #[sqlx::test]

@@ -12,10 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{
-    Ctx, ask, bluesky, channels, directory, discourse, hashnode, hiring, lemmy, linkedin, mastodon, nostr, places, reddit, stackexchange, threads, tumblr, x,
-    youtube,
-};
+use super::{Ctx, directory};
 use crate::events;
 use crate::state::AppState;
 
@@ -28,17 +25,10 @@ pub struct Call {
     pub web: bool,
     /// Offers the company database tool, leaving out the companies this project already has.
     pub directory: Option<Uuid>,
-    /// Offers the company database's lookalikes tool too. Only for a project with customers to match.
-    pub lookalikes: bool,
-    /// Offers Google Maps search through the organization's key, as (organization, project). See places.rs.
-    pub places: Option<(Uuid, Uuid)>,
-    /// Offers the tool that lists a company's open roles from its job board.
-    pub hiring: bool,
     pub max_turns: u32,
     pub budget_usd: f64,
     pub timeout: Duration,
-    /// In-process MCP servers by name, and the tools from them Claude may use. When set they replace the X tools a
-    /// research call gets otherwise.
+    /// In-process MCP servers by name, and the tools from them Claude may use.
     pub servers: HashMap<String, McpServerConfig>,
     pub server_tools: Vec<String>,
     /// AGENT_MODEL unless set.
@@ -54,9 +44,6 @@ impl Call {
             schema,
             web: true,
             directory: None,
-            lookalikes: false,
-            places: None,
-            hiring: false,
             max_turns,
             budget_usd: 1.0,
             timeout: Duration::from_secs(6 * 60),
@@ -74,9 +61,6 @@ impl Call {
             schema,
             web: false,
             directory: None,
-            lookalikes: false,
-            places: None,
-            hiring: false,
             max_turns: 4,
             budget_usd: 0.25,
             timeout: Duration::from_secs(2 * 60),
@@ -123,46 +107,15 @@ pub async fn ask<T: DeserializeOwned>(state: &AppState, run: Option<&Ctx>, call:
     Err(anyhow!("Claude did not return a usable answer ({problem})"))
 }
 
-/// One attempt and no retry, for callers that pay per message and cap their spend: the answer, if it parsed as `T`, and
-/// what the call cost either way.
-pub async fn ask_once<T: DeserializeOwned>(state: &AppState, call: &Call) -> anyhow::Result<(Option<T>, f64)> {
-    let attempt = once(state, None, call, call.prompt.clone()).await?;
-    let parsed = attempt.output.and_then(|value| serde_json::from_value(value).ok());
-    if parsed.is_none() {
-        tracing::warn!(error = ?attempt.error, "claude returned no usable answer");
-    }
-    Ok((parsed, attempt.cost))
-}
-
 async fn once(state: &AppState, run: Option<&Ctx>, call: &Call, mut prompt: String) -> anyhow::Result<Attempt> {
     let tools: Vec<String> = if call.web { WEB_TOOLS.iter().map(|t| t.to_string()).collect() } else { vec![] };
     let mut allowed = tools.clone();
     let mut servers = call.servers.clone();
     allowed.extend(call.server_tools.iter().cloned());
-    if let (true, true, Some(bird)) = (call.web, servers.is_empty(), &state.cfg.bird_bin) {
-        servers.insert("x".to_string(), x::server(bird.clone(), None));
-        allowed.extend([x::SEARCH.to_string(), x::READ.to_string()]);
-        // In the task prompt, not the system prompt: the tasks' own step lists win over system guidance.
-        prompt.push_str(x::GUIDANCE);
-    }
     if let Some(project_id) = call.directory {
-        servers.insert("directory".to_string(), directory::server(state.db.clone(), project_id, call.lookalikes));
+        servers.insert("directory".to_string(), directory::server(state.db.clone(), project_id));
         allowed.push(directory::SEARCH.to_string());
         prompt.push_str(directory::GUIDANCE);
-        if call.lookalikes {
-            allowed.push(directory::LOOKALIKES.to_string());
-            prompt.push_str(directory::LOOKALIKE_GUIDANCE);
-        }
-    }
-    if let Some((org_id, project_id)) = call.places {
-        servers.insert("places".to_string(), places::server(state.clone(), org_id, project_id));
-        allowed.push(places::SEARCH.to_string());
-        prompt.push_str(places::GUIDANCE);
-    }
-    if call.hiring {
-        servers.insert("hiring".to_string(), hiring::server(state.db.clone(), Arc::new(crate::jobs::Boards::new()?)));
-        allowed.push(hiring::JOB_OPENINGS.to_string());
-        prompt.push_str(hiring::GUIDANCE);
     }
     let opts = ClaudeAgentOptions::builder()
         // `tools` only picks built-in tools. MCP tools such as the X ones just need to be allowed.
@@ -175,7 +128,9 @@ async fn once(state: &AppState, run: Option<&Ctx>, call: &Call, mut prompt: Stri
         .model(call.model.clone().unwrap_or_else(|| state.cfg.agent_model.clone()))
         .system_prompt(call.system.clone())
         .max_turns(call.max_turns)
-        .max_budget_usd(call.budget_usd)
+        // AGENT_BUDGET_SCALE: the per-call caps were set for cheaper models; on a subscription they are notional, so a
+        // run on a pricier model can be given more room without editing every call.
+        .max_budget_usd(call.budget_usd * state.cfg.agent_budget_scale)
         .output_format(json!({"type": "json_schema", "schema": call.schema}))
         // stderr is piped by the SDK. Reading it keeps a chatty CLI from blocking on a full pipe.
         .stderr_callback(Arc::new(|line: String| tracing::debug!(target: "claude_cli", "{}", line.trim_end())))
@@ -238,54 +193,10 @@ async fn report_tool(state: &AppState, ctx: &Ctx, name: &str, input: Value) {
     let line = match name {
         "WebSearch" => format!("searching \"{}\"…", input["query"].as_str().unwrap_or_default()),
         "WebFetch" => format!("fetching {}…", short_url(input["url"].as_str().unwrap_or_default())),
-        x::SEARCH => format!("searching X \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        x::READ => format!("reading X post {}…", short_url(input["post"].as_str().unwrap_or_default())),
         directory::SEARCH => {
             let words = ["q", "category", "city", "country"].iter().filter_map(|k| input[*k].as_str()).filter(|s| !s.trim().is_empty());
             format!("searching the company database for \"{}\"…", words.collect::<Vec<_>>().join(" "))
         }
-        directory::LOOKALIKES => "finding companies like your customers in the company database…".to_string(),
-        places::SEARCH => format!(
-            "searching Google Maps for \"{} in {}\"…",
-            input["what"].as_str().unwrap_or_default(),
-            input["where"].as_str().unwrap_or_default()
-        ),
-        hiring::JOB_OPENINGS => format!("checking open roles at {}…", input["domain"].as_str().unwrap_or_default()),
-        reddit::SEARCH => match input["subreddit"].as_str().filter(|s| !s.is_empty()) {
-            Some(sr) => format!("searching r/{sr} \"{}\"…", input["query"].as_str().unwrap_or_default()),
-            None => format!("searching Reddit \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        },
-        reddit::READ => format!("reading {}…", short_url(input["thread"].as_str().unwrap_or_default())),
-        bluesky::SEARCH => format!("searching Bluesky \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        mastodon::SEARCH => format!("searching Mastodon \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        linkedin::SEARCH => format!("searching LinkedIn \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        linkedin::PEOPLE => match input["company"].as_str().filter(|c| !c.trim().is_empty()) {
-            Some(company) => format!("searching LinkedIn for people at {}…", company.trim()),
-            None => format!("searching LinkedIn for {}…", input["titles"].as_str().or(input["keywords"].as_str()).unwrap_or("people")),
-        },
-        linkedin::PROFILE => format!("reading {}…", short_url(input["profile"].as_str().unwrap_or_default())),
-        threads::SEARCH => format!("searching Threads \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        youtube::SEARCH => format!("searching YouTube \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        bluesky::READ | mastodon::READ | linkedin::READ | threads::READ => format!("reading {}…", short_url(input["post"].as_str().unwrap_or_default())),
-        youtube::READ => format!("reading {}…", short_url(input["video"].as_str().unwrap_or_default())),
-        stackexchange::SEARCH => format!("searching Stack Exchange \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        stackexchange::READ => format!("reading {}…", short_url(input["question"].as_str().unwrap_or_default())),
-        discourse::SEARCH => match input["forum"].as_str().filter(|f| !f.trim().is_empty()) {
-            Some(forum) => format!("searching {} \"{}\"…", short_url(forum), input["query"].as_str().unwrap_or_default()),
-            None => format!("searching Discourse \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        },
-        discourse::READ => format!("reading {}…", short_url(input["topic"].as_str().unwrap_or_default())),
-        lemmy::SEARCH => format!("searching Lemmy \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        lemmy::READ => format!("reading {}…", short_url(input["link"].as_str().unwrap_or_default())),
-        nostr::SEARCH => format!("searching Nostr \"{}\"…", input["query"].as_str().unwrap_or_default()),
-        tumblr::SEARCH => format!("searching Tumblr #{}…", input["tag"].as_str().unwrap_or_default().trim_start_matches('#')),
-        hashnode::SEARCH => format!("searching Hashnode #{}…", input["tag"].as_str().unwrap_or_default().trim_start_matches('#')),
-        channels::DISCORD_SEARCH => format!("searching Discord \"{}\"…", input["keywords"].as_str().unwrap_or_default()),
-        channels::TELEGRAM_SEARCH => format!("searching Telegram \"{}\"…", input["keywords"].as_str().unwrap_or_default()),
-        nostr::READ | tumblr::READ | hashnode::READ | channels::DISCORD_READ | channels::TELEGRAM_READ => {
-            format!("reading {}…", short_url(input["link"].as_str().unwrap_or_default()))
-        }
-        other if other.starts_with(ask::PREFIX) => ask::progress(other),
         other => format!("{other}…"),
     };
     let step = ctx.step();

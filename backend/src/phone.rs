@@ -57,12 +57,6 @@ const COUNTRIES: &[(&str, &str, Option<Tz>)] = &[
     ("CL", "56", Some(Tz::America__Santiago)),
 ];
 
-/// Where carriers or the law expect a marketing text to say how to opt out, so the first text to a number there ends with
-/// a STOP line: the US and Canada (CTIA and CASL), the UK, France, Australia and New Zealand.
-const STOP_LINE_COUNTRIES: [&str; 6] = ["US", "CA", "GB", "FR", "AU", "NZ"];
-
-pub const STOP_LINE: &str = "Reply STOP to opt out.";
-
 /// `raw` in E.164, or None when it can't be one. `country` is the ISO code to read a local number by.
 pub fn normalize(raw: &str, country: &str) -> Option<String> {
     let raw = raw.trim().trim_start_matches("whatsapp:").trim();
@@ -106,54 +100,15 @@ pub fn country(e164: &str) -> Option<&'static str> {
     known.first().map(|(iso, ..)| *iso)
 }
 
-/// Canada's area codes, which share +1 with the US.
-const CANADA: [&str; 57] = [
-    "204", "226", "236", "249", "250", "257", "263", "289", "306", "343", "354", "365", "367", "368", "382", "387", "403", "416", "418", "428",
-    "431", "437", "438", "450", "460", "468", "474", "506", "514", "519", "548", "579", "581", "584", "587", "604", "613", "639", "647", "672",
-    "683", "705", "709", "742", "753", "778", "780", "782", "807", "819", "825", "867", "873", "879", "902", "905", "942",
-];
-
-/// The rest of +1 outside the US: the Caribbean and the Pacific territories, each under area codes of its own.
-const NANP_ELSEWHERE: [(&str, &str); 27] = [
-    ("242", "BS"), ("246", "BB"), ("264", "AI"), ("268", "AG"), ("284", "VG"), ("340", "VI"), ("345", "KY"), ("441", "BM"), ("473", "GD"),
-    ("649", "TC"), ("658", "JM"), ("664", "MS"), ("670", "MP"), ("671", "GU"), ("684", "AS"), ("721", "SX"), ("758", "LC"), ("767", "DM"),
-    ("784", "VC"), ("787", "PR"), ("809", "DO"), ("829", "DO"), ("849", "DO"), ("868", "TT"), ("869", "KN"), ("876", "JM"), ("939", "PR"),
-];
-
-/// The country of a +1 number by its area code: Canada, a Caribbean or Pacific one, else the US. None for other numbers.
-/// country() keeps reading +1 as the US, since texting rules follow the US there.
-pub fn nanp_country(e164: &str) -> Option<&'static str> {
-    let area = e164.strip_prefix("+1")?.get(..3)?;
-    if CANADA.contains(&area) {
-        return Some("CA");
-    }
-    Some(NANP_ELSEWHERE.iter().find(|(code, _)| *code == area).map_or("US", |(_, iso)| *iso))
-}
-
 /// The lead's time zone, from their number, else their country, when that country keeps one time zone.
 pub fn time_zone(e164: &str, country_code: &str) -> Option<Tz> {
     let zone = |iso: &str| COUNTRIES.iter().find(|(c, ..)| c.eq_ignore_ascii_case(iso)).and_then(|(.., tz)| *tz);
     country(e164).and_then(zone).or_else(|| zone(country_code.trim()))
 }
 
-pub fn needs_stop_line(e164: &str) -> bool {
-    country(e164).is_some_and(|c| STOP_LINE_COUNTRIES.contains(&c))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plus_one_numbers_belong_to_the_country_of_their_area_code() {
-        assert_eq!(nanp_country("+14155550134"), Some("US"));
-        assert_eq!(nanp_country("+14165550134"), Some("CA"));
-        assert_eq!(nanp_country("+18765550134"), Some("JM"));
-        assert_eq!(nanp_country("+17875550134"), Some("PR"));
-        assert_eq!(nanp_country("+447700900123"), None);
-        assert_eq!(nanp_country("+1"), None);
-        assert_eq!(country("+14165550134"), Some("US"), "texting keeps the US rules");
-    }
 
     #[test]
     fn numbers_come_out_in_e164() {
@@ -195,7 +150,5 @@ mod tests {
         // Several time zones, so the country can't say which. A known country of a lead still can.
         assert_eq!(time_zone("+14155550134", ""), None);
         assert_eq!(time_zone("+999123456789", "DE"), Some(Tz::Europe__Berlin));
-        assert!(needs_stop_line("+14155550134") && needs_stop_line("+447700900123"));
-        assert!(!needs_stop_line("+491701234567"));
     }
 }

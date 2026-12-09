@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/form";
 import { Card } from "@/components/ui/misc";
 import { api } from "@/lib/api";
-import type { FollowUp, ProjectSettings, SegmentSteps, SegmentWithStats } from "@/lib/types";
+import type { FollowUp, ProjectSettings, SegmentWithStats } from "@/lib/types";
 import { cn, plural } from "@/lib/utils";
 import { fetcher } from "@/hooks/use-me";
 import { useKeepFocus } from "@/hooks/use-keep-focus";
@@ -22,10 +22,9 @@ const SAVE = "Save follow-ups";
 
 /** Whether the campaign follows the project's follow-ups or has its own. Its own start as a copy of the project's, saved at
  *  once so nothing changes until someone edits them, and edits wait for Save. The page keys it on the saved steps, so a save
- *  starts the draft over. A campaign brought over from another tool sends the steps it came with and shows nothing here. */
+ *  starts the draft over. */
 export function FollowUpsCard({ segment }: { segment: SegmentWithStats }) {
   const { mutate } = useSWRConfig();
-  const { data: imported } = useSWR<SegmentSteps>(`/segments/${segment.id}/steps`, fetcher);
   const { data: settings } = useSWR<ProjectSettings>(`/projects/${segment.project_id}/settings`, fetcher);
   // The API and MCP may leave a step's instructions out, and the editor needs text.
   const saved = segment.follow_ups?.map((f) => ({ ...f, instructions: f.instructions || "" })) ?? null;
@@ -35,7 +34,6 @@ export function FollowUpsCard({ segment }: { segment: SegmentWithStats }) {
   const root = useKeepFocus<HTMLDivElement>(`follow-ups:${segment.id}`, [LABEL, SAVE]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   useLeaveGuard(dirty);
-  if (!imported || imported.steps.length > 0) return null;
 
   const save = async (follow_ups: FollowUp[] | null, message: string) => {
     setSaving(true);
@@ -146,7 +144,7 @@ function ProjectSteps({ steps }: { steps: FollowUp[] }) {
         <li key={i} className={cn("px-3 py-2.5", !f.enabled && "text-muted-foreground")}>
           <p>
             <span className="font-medium">
-              {f.kind === "call" ? "Call" : "Follow-up"} {i + 1}
+              Follow-up {i + 1}
             </span>
             <span className="text-muted-foreground">
               {" "}

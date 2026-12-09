@@ -164,8 +164,9 @@ pub struct Added {
     pub skipped: u64,
 }
 
-/// For the public API: adds to the org's list called `name`, making it when there's none, so a CRM can sync in batches.
+/// Adds to the org's list called `name`, making it when there's none, so a CRM can sync in batches.
 /// `scope` left out keeps an existing list's projects and covers all of them for a new one.
+#[cfg(test)]
 pub async fn add_by_name<'a>(
     db: &PgPool,
     org_id: Uuid,
@@ -337,7 +338,7 @@ async fn list(State(state): State<AppState>, auth: Auth) -> AppResult<Json<Vec<S
 #[derive(Deserialize)]
 pub struct ScopeBody {
     /// Required: null covers every project. Left out is a 422 rather than a silent "all".
-    #[serde(default, deserialize_with = "crate::deals::nullable")]
+    #[serde(default, deserialize_with = "crate::routes::util_input::nullable")]
     pub project_ids: Option<Option<Vec<Uuid>>>,
 }
 
@@ -363,18 +364,12 @@ async fn entries(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>
 #[cfg(test)]
 mod tests {
     use axum::extract::{Json, State};
-    use axum::Router;
-    use serde_json::{Value, json};
     use sqlx::PgPool;
     use uuid::Uuid;
 
     use super::{Kind, UploadBody};
     use crate::auth::Auth;
-    use crate::crypto::sha256_hex;
     use crate::models::Lead;
-
-    const KEY_A: &str = "splee_lists_key_a";
-    const KEY_B: &str = "splee_lists_key_b";
 
     #[test]
     fn the_column_with_the_most_emails_or_domains_is_picked() {
@@ -393,10 +388,10 @@ mod tests {
         projects: [Uuid; 2],
     }
 
-    /// Acme with KEY_A and Other with KEY_B, two projects each.
+    /// Acme and Other, two projects each.
     async fn seed(db: &PgPool) -> (Org, Org) {
         let mut orgs = vec![];
-        for (name, key) in [("Acme", KEY_A), ("Other", KEY_B)] {
+        for name in ["Acme", "Other"] {
             let id: Uuid = sqlx::query_scalar("insert into organizations (name) values ($1) returning id").bind(name).fetch_one(db).await.unwrap();
             let mut projects = [Uuid::nil(); 2];
             for (i, p) in projects.iter_mut().enumerate() {
@@ -407,12 +402,6 @@ mod tests {
                     .await
                     .unwrap();
             }
-            sqlx::query("insert into api_keys (org_id, name, prefix, key_hash) values ($1, 'CRM', 'splee_lists_', $2)")
-                .bind(id)
-                .bind(sha256_hex(key))
-                .execute(db)
-                .await
-                .unwrap();
             orgs.push(Org { id, projects });
         }
         let b = orgs.pop().unwrap();
@@ -468,7 +457,7 @@ mod tests {
             .fetch_one(&db)
         };
         let status = |id: Uuid| sqlx::query_as::<_, (String, Option<String>)>("select status, error from email_messages where id = $1").bind(id).fetch_one(&db);
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let email = queue().await.unwrap();
         crate::mail::sender::tick(&state).await.unwrap();
         assert_eq!(status(email).await.unwrap(), ("cancelled".into(), Some("Recipient is on the do-not-contact list".into())));
@@ -489,8 +478,8 @@ mod tests {
     async fn an_upload_with_a_taken_name_gets_a_suffix(db: PgPool) {
         let (a, b) = seed(&db).await;
         let user: Uuid = sqlx::query_scalar("insert into users (email, password_hash) values ('jo@acme.example', 'x') returning id").fetch_one(&db).await.unwrap();
-        let state = crate::autopilot::tests::state(db.clone());
-        let auth = |org_id| Auth { user_id: user, org_id, role: "owner".into(), token_hash: String::new() };
+        let state = crate::state::tests::state(db.clone());
+        let auth = |org_id| Auth { user_id: user, org_id };
         let upload = |org_id: Uuid, name: &str, csv: &str| {
             let body = UploadBody { name: name.into(), csv: csv.into(), column: None, project_ids: None };
             super::upload(State(state.clone()), auth(org_id), Json(body))
@@ -510,65 +499,5 @@ mod tests {
         assert_eq!(names, ["CRM customers"]);
         assert_eq!(super::all(&db, a.id).await.unwrap().len(), 3);
         assert!(upload(a.id, "Nothing", "Name\nAna\n").await.is_err(), "a file with no emails or domains");
-    }
-
-    // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn the_api_manages_lists_and_refuses_bad_scopes(db: PgPool) {
-        let (a, b) = seed(&db).await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/api", listener.local_addr().unwrap());
-        let state = crate::autopilot::tests::state(db.clone());
-        let app = Router::new().nest("/api", super::super::api_v1::router(&state)).with_state(state);
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let client = reqwest::Client::new();
-        let call = |method: reqwest::Method, key: &str, path: &str, body: Option<Value>| {
-            let mut req = client.request(method, format!("{base}{path}")).bearer_auth(key);
-            if let Some(body) = body {
-                req = req.json(&body);
-            }
-            async move {
-                let res = req.send().await.unwrap();
-                (res.status().as_u16(), res.json::<Value>().await.unwrap_or(Value::Null))
-            }
-        };
-        let post = |path: &str, body: Value| call(reqwest::Method::POST, KEY_A, path, Some(body));
-        let people = "/v1/suppression-lists/people";
-
-        assert_eq!(post(people, json!({"list": "CRM", "people": [{"email": "a@x.example"}], "project_ids": []})).await.0, 422);
-        let foreign = json!({"list": "CRM", "people": [{"email": "a@x.example"}], "project_ids": [b.projects[0]]});
-        assert_eq!(post(people, foreign).await.0, 422);
-        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from suppression_lists").fetch_one(&db).await.unwrap(), 0);
-
-        let body = json!({"list": "CRM", "people": [{"email": "A@x.example"}, {"email": "b@x.example"}, {"email": "nope"}], "project_ids": [a.projects[0]]});
-        let (status, made) = post(people, body).await;
-        assert_eq!((status, made["added"].clone(), made["skipped"].clone()), (200, json!(2), json!(1)), "{made}");
-        assert_eq!(made["list"]["project_ids"], json!([a.projects[0]]));
-        let id = made["list"]["id"].as_str().unwrap().to_string();
-        // The same name adds to that list and keeps its projects, so a CRM can sync in batches.
-        let (_, more) = post(people, json!({"list": "crm", "people": [{"email": "b@x.example"}, {"email": "c@x.example"}]})).await;
-        assert_eq!((more["list"]["id"].as_str(), more["added"].clone(), more["skipped"].clone()), (Some(id.as_str()), json!(1), json!(1)));
-        assert_eq!((more["list"]["entries"].clone(), more["list"]["project_ids"].clone()), (json!(3), json!([a.projects[0]])));
-        assert_eq!(post("/v1/suppression-lists/companies", json!({"list": "CRM", "domains": ["x.example"]})).await.0, 422, "a people list");
-        let (status, firms) = post("/v1/suppression-lists/companies", json!({"list": "Agencies", "domains": ["x.example"], "project_ids": null})).await;
-        assert_eq!((status, firms["list"]["project_ids"].clone(), firms["list"]["kind"].clone()), (200, Value::Null, json!("companies")));
-
-        let (_, listed) = call(reqwest::Method::GET, KEY_A, "/v1/suppression-lists", None).await;
-        assert_eq!(listed.as_array().map(Vec::len), Some(2));
-        assert_eq!(call(reqwest::Method::GET, KEY_B, "/v1/suppression-lists", None).await, (200, json!([])));
-        let entries = format!("/v1/suppression-lists/{id}/entries");
-        assert_eq!(call(reqwest::Method::GET, KEY_A, &format!("{entries}?limit=1&offset=1"), None).await, (200, json!({"items": ["b@x.example"], "total": 3})));
-        assert_eq!(call(reqwest::Method::GET, KEY_B, &entries, None).await.0, 404);
-
-        let one = format!("/v1/suppression-lists/{id}");
-        assert_eq!(call(reqwest::Method::PATCH, KEY_A, &one, Some(json!({}))).await.0, 422, "project_ids is required");
-        assert_eq!(call(reqwest::Method::PATCH, KEY_A, &one, Some(json!({"project_ids": []}))).await.0, 422);
-        assert_eq!(call(reqwest::Method::PATCH, KEY_B, &one, Some(json!({"project_ids": null}))).await.0, 404);
-        let (status, all) = call(reqwest::Method::PATCH, KEY_A, &one, Some(json!({"project_ids": null}))).await;
-        assert_eq!((status, all["project_ids"].clone()), (200, Value::Null));
-        assert_eq!(call(reqwest::Method::DELETE, KEY_B, &one, None).await.0, 404);
-        assert_eq!(call(reqwest::Method::DELETE, KEY_A, &one, None).await, (200, json!({"ok": true})));
-        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from suppression_list_entries").fetch_one(&db).await.unwrap(), 1);
     }
 }

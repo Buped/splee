@@ -18,96 +18,11 @@ pub struct User {
     pub created_at: Ts,
 }
 
-/// A Google or Microsoft account the user signs in with (routes/sso.rs). The subject stays on the server.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct Identity {
-    pub id: Uuid,
-    pub provider: String,
-    pub email: String,
-    pub created_at: Ts,
-}
-
-/// A passkey the user signs in with (routes/passkeys.rs).
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct Passkey {
-    pub id: Uuid,
-    pub name: String,
-    /// Adding it checked a PIN, fingerprint or face.
-    pub user_verified: bool,
-    pub created_at: Ts,
-    pub last_used_at: Option<Ts>,
-}
-
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct Organization {
     pub id: Uuid,
     pub name: String,
     pub created_at: Ts,
-}
-
-/// How long an invite link works, so a forwarded or forgotten link can't be used to join months later.
-pub const INVITE_TTL: &str = "7 days";
-
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct Invite {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub email: String,
-    pub role: String,
-    #[serde(skip)]
-    pub token: String,
-    pub invited_by: Option<Uuid>,
-    pub accepted_at: Option<Ts>,
-    pub created_at: Ts,
-    /// Not a column: queries select it as created_at + INVITE_TTL.
-    pub expires_at: Ts,
-}
-
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct ApiKey {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub name: String,
-    pub prefix: String,
-    pub last_used_at: Option<Ts>,
-    pub revoked_at: Option<Ts>,
-    pub created_at: Ts,
-}
-
-/// An audit log entry (audit.rs). actor_name is the member's name or email, or the key's name, and empty for one deleted since.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct AuditEvent {
-    pub id: Uuid,
-    pub action: String,
-    pub actor_user_id: Option<Uuid>,
-    pub actor_key_id: Option<Uuid>,
-    pub actor_name: String,
-    pub target_type: String,
-    pub target_id: Option<Uuid>,
-    pub target_label: String,
-    pub details: Value,
-    pub ip: Option<String>,
-    pub created_at: Ts,
-}
-
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct NotificationPrefs {
-    pub user_id: Uuid,
-    pub hot_lead_email: bool,
-    pub daily_digest: bool,
-    pub weekly_report: bool,
-}
-
-/// A browser the member turned push notifications on in. The endpoint and keys stay on the server.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct PushDevice {
-    pub id: Uuid,
-    /// Like "Chrome on macOS".
-    pub user_agent: String,
-    pub created_at: Ts,
-    pub last_success_at: Option<Ts>,
-    /// Sends in a row that didn't go through.
-    pub failures: i32,
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -438,31 +353,6 @@ pub struct Competitor {
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
-pub struct WebhookDelivery {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    pub event: String,
-    pub payload: Value,
-    /// None when the endpoint answered 2xx.
-    pub error: Option<String>,
-    /// The endpoint it went to.
-    pub url: String,
-    pub created_at: Ts,
-}
-
-/// A URL a project sends to: a chat for its alerts (chat_channels), like a Slack, Discord, Teams, Google Chat or Telegram
-/// webhook, ntfy or Pushover, or an endpoint for its lead events (webhook_endpoints).
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct Endpoint {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    pub url: String,
-    pub error: Option<String>,
-    pub failed_at: Option<Ts>,
-    pub created_at: Ts,
-}
-
-#[derive(Debug, Clone, Serialize, FromRow)]
 pub struct SavedReply {
     pub id: Uuid,
     pub project_id: Uuid,
@@ -547,12 +437,10 @@ pub struct Segment {
     pub send_start_hour: Option<i32>,
     #[sqlx(default)]
     pub send_end_hour: Option<i32>,
-    /// When it starts itself, as its Start button would, in the name of start_by_user or start_by_key. Starting or archiving
-    /// it clears all three.
+    /// When it starts itself, as its Start button would. Starting or archiving it clears it.
     #[sqlx(default)]
     pub start_at: Option<Ts>,
-    /// When it pauses itself, as its Pause button would, in the name of pause_by_user or pause_by_key. Pausing or archiving it
-    /// clears all three, and starting it doesn't.
+    /// When it pauses itself, as its Pause button would. Pausing or archiving it clears it, and starting it doesn't.
     #[sqlx(default)]
     pub pause_at: Option<Ts>,
     /// The mailboxes its first emails go out from, in place of the project's mailbox_ids. Null follows the project's.
@@ -597,17 +485,6 @@ pub struct Company {
     pub source_url: String,
     pub status: String,
     pub created_at: Ts,
-    /// Its best lead's score, or its own while it has none. See score.rs.
-    #[sqlx(default)]
-    pub score: i16,
-    #[sqlx(default)]
-    pub score_fit: i16,
-    #[sqlx(default)]
-    pub score_intent: i16,
-    #[sqlx(default)]
-    pub score_reasons: sqlx::types::Json<Vec<crate::score::Reason>>,
-    #[sqlx(default)]
-    pub scored_at: Option<Ts>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, FromRow)]
@@ -653,17 +530,6 @@ pub struct Lead {
     pub email_search_lookups: i32,
     pub email_search_credits: Option<i32>,
     pub email_searched_at: Option<Ts>,
-    /// 0-100, fit plus intent, from score.rs. Reasons are the strongest first.
-    #[sqlx(default)]
-    pub score: i16,
-    #[sqlx(default)]
-    pub score_fit: i16,
-    #[sqlx(default)]
-    pub score_intent: i16,
-    #[sqlx(default)]
-    pub score_reasons: sqlx::types::Json<Vec<crate::score::Reason>>,
-    #[sqlx(default)]
-    pub scored_at: Option<Ts>,
     /// The team member who works the lead, or None. See ownership.rs.
     #[sqlx(default)]
     pub owner_id: Option<Uuid>,
@@ -762,86 +628,9 @@ pub struct Mailbox {
     pub provider: String,
     /// The provider signed Splee out, so it waits for someone to sign in again.
     pub needs_reconnect: bool,
-    /// Set while the Deliverability check holds it (status paused, why in last_error). See crate::deliverability.
-    pub health_held_at: Option<Ts>,
     /// Whose mailbox it is. The "by mailbox" assignment rule gives them the leads it emailed.
     #[sqlx(default)]
     pub owner_id: Option<Uuid>,
-}
-
-/// A mailbox's booking page at /book/{slug}. See crate::booking.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct BookingPage {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub mailbox_id: Uuid,
-    pub slug: String,
-    pub name: String,
-    pub duration_minutes: i32,
-    pub timezone: String,
-    /// Monday first: None for a day off, else [start, end] in minutes after midnight.
-    pub hours: sqlx::types::Json<Vec<Option<[i32; 2]>>>,
-    pub buffer_minutes: i32,
-    pub notice_minutes: i32,
-    pub days_ahead: i32,
-    pub location: String,
-    /// How long before a call the guest gets a reminder, 0 for none.
-    pub reminder_hours: i32,
-    #[serde(skip)]
-    pub calendar_url_enc: String,
-    pub calendar_error: String,
-    pub created_at: Ts,
-}
-
-/// A call booked on a booking page. Its token_hash, token_enc, ip and remind_at columns are left out.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct Booking {
-    pub id: Uuid,
-    pub page_id: Uuid,
-    pub starts_at: Ts,
-    pub ends_at: Ts,
-    pub name: String,
-    pub email: String,
-    pub note: String,
-    pub timezone: String,
-    pub sequence: i32,
-    pub cancelled_at: Option<Ts>,
-    pub created_at: Ts,
-}
-
-/// A domain bought through the org's registrar to send from. `mailboxes` and `warming` count the org's mailboxes on it
-/// and those with warmup on. See crate::domains.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct SendingDomain {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub domain: String,
-    pub status: String,
-    pub price_micros: i64,
-    pub order_id: String,
-    pub error: String,
-    pub expires_on: Option<chrono::NaiveDate>,
-    pub registered_at: Option<Ts>,
-    pub provider: String,
-    pub forward_to: String,
-    pub dmarc_email: String,
-    pub dns_status: String,
-    pub records: Value,
-    pub dns: Value,
-    pub created_at: Ts,
-    pub mailboxes: i64,
-    pub warming: i64,
-}
-
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct RegistrarAccount {
-    pub provider: String,
-    pub account: String,
-    #[serde(skip)]
-    pub api_key_enc: String,
-    #[serde(skip)]
-    pub secret_enc: String,
-    pub created_at: Ts,
 }
 
 /// GET /mailboxes/warmup: one of the org's mailboxes with warmup on, over the last 14 days. `inbox` and `spam` are
@@ -921,113 +710,6 @@ pub struct EmailAttachment {
     pub stored: bool,
     pub created_at: Ts,
 }
-
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct TextMessage {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    pub lead_id: Uuid,
-    pub segment_id: Option<Uuid>,
-    pub channel: String,
-    /// "sequence" for a step of the project's text_steps, "reply" for one typed in the inbox.
-    pub kind: String,
-    pub step: i32,
-    pub to_number: String,
-    /// The text, or for a WhatsApp template its text with the lead's details filled in, as a preview.
-    pub body: String,
-    /// A WhatsApp template's Content SID and its variables, sent instead of the body.
-    pub template_sid: String,
-    pub template_vars: Value,
-    pub status: String,
-    pub due_at: Option<Ts>,
-    pub sent_at: Option<Ts>,
-    pub twilio_sid: Option<String>,
-    pub error: String,
-    pub created_at: Ts,
-}
-
-/// A call to a lead: an open call step, or one someone made or logged. See calls.rs. twilio_sid and transcript_parts
-/// stay in the database.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct Call {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    pub lead_id: Uuid,
-    pub segment_id: Option<Uuid>,
-    /// "sequence" for a call step of the project's follow-ups, "manual" for one logged without a step.
-    pub kind: String,
-    pub step: i32,
-    pub instructions: String,
-    /// Who should make it. None is anyone on the team.
-    pub owner_id: Option<Uuid>,
-    pub status: String,
-    pub due_at: Ts,
-    pub closed_at: Option<Ts>,
-    pub cancel_reason: String,
-    pub to_number: String,
-    pub called_by: Option<Uuid>,
-    pub called_at: Option<Ts>,
-    /// Twilio's word for how the lead's side ended, like completed, busy or no-answer.
-    pub call_status: String,
-    pub duration_secs: Option<i32>,
-    #[serde(skip)]
-    pub recording_sid: String,
-    pub recording_url: String,
-    pub recording_secs: Option<i32>,
-    pub outcome: Option<String>,
-    pub notes: String,
-    pub transcript: String,
-    pub transcribed_at: Option<Ts>,
-    pub summary: String,
-    pub next_step: String,
-    pub created_at: Ts,
-    /// The call's id in Aircall, for one made or taken there (aircall/).
-    pub aircall_id: Option<i64>,
-    /// The call's id in Dialpad, for one made or taken there (dialpad/).
-    pub dialpad_id: Option<i64>,
-    /// The call's id in JustCall, for one made or taken there (justcall/).
-    pub justcall_id: Option<i64>,
-    /// A call the lead made to the team, rather than one the team made to them.
-    pub inbound: bool,
-    /// The follow-up email the agent drafted from the transcript, when someone talked with the lead (agent/calls.rs).
-    pub follow_up_email_id: Option<Uuid>,
-}
-
-/// A sales meeting with a lead, from Fireflies, Fathom, Gong, Zoom or tl;dv, and the agent's notes on it. See meetings/. The
-/// transcript is only read by the agent, so it's not here.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct Meeting {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    pub lead_id: Uuid,
-    pub provider: String,
-    pub external_id: String,
-    /// The Splee booking it was, when there was one.
-    pub booking_id: Option<Uuid>,
-    pub title: String,
-    pub started_at: Ts,
-    pub duration_secs: Option<i32>,
-    /// [{"name", "email"}], without the team.
-    pub attendees: Value,
-    /// The provider's own summary, or empty.
-    pub provider_summary: String,
-    pub recording_url: String,
-    pub summary: String,
-    /// A list of strings.
-    pub next_steps: Value,
-    pub follow_up_email_id: Option<Uuid>,
-    pub suggested_stage_id: Option<Uuid>,
-    pub stage_reason: String,
-    /// none, or pending until someone accepts or dismisses the suggested stage.
-    pub stage_status: String,
-    pub summarized_at: Option<Ts>,
-    pub created_at: Ts,
-}
-
-/// Meeting's columns, for selects that leave the transcript behind.
-pub const MEETING_COLUMNS: &str = "m.id, m.project_id, m.lead_id, m.provider, m.external_id, m.booking_id, m.title, m.started_at, m.duration_secs,
-       m.attendees, m.provider_summary, m.recording_url, m.summary, m.next_steps, m.follow_up_email_id, m.suggested_stage_id, m.stage_reason,
-       m.stage_status, m.summarized_at, m.created_at";
 
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct LinkedinMessage {
@@ -1110,21 +792,6 @@ pub struct Import {
     pub created_at: Ts,
 }
 
-/// Campaigns being brought over from another outreach tool (outreach/). The key is never sent back.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct OutreachImport {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    pub tool: String,
-    pub status: String,
-    pub campaigns: Value,
-    pub include_blocklist: bool,
-    pub blocklist_added: i32,
-    pub error: String,
-    pub created_at: Ts,
-    pub finished_at: Option<Ts>,
-}
-
 /// One email of a campaign brought over from another tool.
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct SegmentStep {
@@ -1132,155 +799,6 @@ pub struct SegmentStep {
     pub delay_days: i32,
     pub subject: String,
     pub body: String,
-}
-
-/// A reply or post for a social platform, drafted by a social run or written by the user, posted once approved.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct SocialPost {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    pub run_id: Option<Uuid>,
-    /// "x", "reddit", "bluesky", "mastodon", "linkedin", "threads", "youtube", "stackexchange", "dev", "discourse", "lemmy", "nostr",
-    /// "tumblr", "hashnode", "discord", "telegram", "facebook", "instagram" or "blog".
-    pub platform: String,
-    /// The link of the post or comment it answers, None for an original post.
-    pub in_reply_to: Option<String>,
-    /// The text it answers, for the reviewer.
-    pub context: String,
-    /// Reddit: where an original post goes, or the thread's subreddit. Lemmy: the same for its community, as name@instance.
-    pub subreddit: String,
-    /// Reddit, Lemmy and Discourse original posts and DEV, Hashnode and blog articles only.
-    pub title: String,
-    /// DEV articles, at most 4, Hashnode and blog articles, at most 5, and Tumblr posts, at most 10.
-    pub tags: Vec<String>,
-    pub body: String,
-    /// Why the agent picked the thread.
-    pub reason: String,
-    /// draft, approved, posted, failed or skipped.
-    pub status: String,
-    /// The handle or username it went out from, or the Unipile account id for LinkedIn.
-    pub account: String,
-    pub url: String,
-    pub error: Option<String>,
-    pub posted_at: Option<Ts>,
-    pub created_at: Ts,
-    pub updated_at: Ts,
-    /// Discourse only: the forum it goes to. None once that forum is removed.
-    pub forum_id: Option<Uuid>,
-    /// Discord, Telegram, Facebook and Instagram only: the channel, Page or account it goes to. None once it's gone.
-    pub channel_id: Option<Uuid>,
-    /// A Facebook post's link, shown as a preview under it. Empty for none.
-    pub link: String,
-    /// An Instagram post's picture, which Instagram downloads when it's published.
-    pub image_url: String,
-    #[serde(skip)]
-    pub container_id: String,
-    /// Blog articles only: the blog it goes to, None once that blog is removed, and its excerpt.
-    pub blog_id: Option<Uuid>,
-    pub excerpt: String,
-    /// The article went in as a draft on the blog, for the user to publish there.
-    pub saved_as_draft: bool,
-}
-
-/// A Discord text channel or a Telegram group or channel the project's bot can see, or a Facebook Page or Instagram account the
-/// user who signed in with Facebook manages. Picked ones are read and posted in.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct SocialChannel {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    /// "discord", "telegram", "facebook" or "instagram".
-    pub platform: String,
-    /// Discord's channel id, Telegram's chat id, the Page's id or the Instagram account's.
-    pub chat_id: String,
-    /// The Discord server, or the Page an Instagram account is linked to. Empty on Telegram and for a Page.
-    pub guild_id: String,
-    pub guild_name: String,
-    pub name: String,
-    /// "text" or "announcement" on Discord, "group", "supergroup" or "channel" on Telegram, "page" or "instagram".
-    pub kind: String,
-    /// A public Telegram chat's @username, a Page's or an Instagram account's.
-    pub username: String,
-    /// On Facebook and Instagram, whether the user may answer comments, for can_read, and post, for can_send.
-    pub can_read: bool,
-    pub can_send: bool,
-    pub picked: bool,
-    #[serde(skip)]
-    pub last_message_id: String,
-    pub created_at: Ts,
-    /// The Page's access token, encrypted, which its Instagram account uses too. Empty once Meta signed Splee out.
-    #[serde(skip)]
-    pub token_enc: String,
-}
-
-impl SocialChannel {
-    /// "#general in Acme" on Discord, @acme on Instagram, the chat's title on Telegram and the Page's name on Facebook.
-    pub fn label(&self) -> String {
-        match self.platform.as_str() {
-            "discord" => format!("#{} in {}", self.name, self.guild_name),
-            "instagram" => format!("@{}", self.username),
-            _ => self.name.clone(),
-        }
-    }
-}
-
-/// A Discourse forum the project joins. Its key stays out of the JSON.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct DiscourseForum {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    /// Like https://forum.example.com, or https://example.com/forum for a forum under a path.
-    pub url: String,
-    pub username: String,
-    /// "user" for a User API Key, "admin" for an API key an admin made, which acts as `username`.
-    pub key_kind: String,
-    #[serde(skip)]
-    pub key_enc: String,
-    /// {host and path}/u/{username}, lowercase, which the daily cap counts by.
-    pub account: String,
-    /// Where new topics go. None for replies only.
-    pub category_id: Option<i64>,
-    pub category_name: String,
-    pub error: Option<String>,
-    pub failed_at: Option<Ts>,
-    /// Posting waits until then, after the forum answered 429 with a Retry-After.
-    pub held_until: Option<Ts>,
-    pub created_at: Ts,
-}
-
-/// One of the company's own blogs, which articles are published on. Its secret stays out of the JSON.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct Blog {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    /// "wordpress", "ghost" or "webflow".
-    pub kind: String,
-    /// The WordPress site, Ghost's admin address, or the Webflow site's public address.
-    pub url: String,
-    /// The site's title.
-    pub name: String,
-    /// WordPress only: the user the application password belongs to.
-    pub username: String,
-    #[serde(skip)]
-    pub secret_enc: String,
-    /// What the weekly cap counts by, in any project.
-    pub account: String,
-    /// Webflow only: the site, the CMS collection articles go in, and the collection's field slugs for each part.
-    pub site_id: String,
-    pub collection_id: String,
-    pub collection_name: String,
-    pub collection_slug: String,
-    pub title_field: String,
-    pub body_field: String,
-    pub tags_field: String,
-    pub excerpt_field: String,
-    /// False saves articles as drafts on the blog.
-    pub publish: bool,
-    pub weekly_cap: i32,
-    /// The blog turned the credentials down, and nothing goes out until it's connected again.
-    pub paused: bool,
-    pub error: Option<String>,
-    pub failed_at: Option<Ts>,
-    pub created_at: Ts,
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -1308,39 +826,5 @@ pub struct AgentEvent {
     pub kind: String,
     pub message: String,
     pub data: Value,
-    pub created_at: Ts,
-}
-
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct SupportMessage {
-    pub id: Uuid,
-    pub conversation_id: Uuid,
-    pub role: String,
-    pub content: String,
-    pub created_at: Ts,
-}
-
-/// A company database search saved on a project's Companies page (saved_searches.rs). Empty filters aren't applied.
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct SavedSearch {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    /// Who hears about new matches. None for one saved with an API key.
-    pub user_id: Option<Uuid>,
-    pub name: String,
-    pub q: String,
-    pub country: String,
-    pub city: String,
-    pub category: String,
-    pub has_email: bool,
-    pub has_phone: bool,
-    pub tech: String,
-    pub chat_alerts: bool,
-    pub add_to_segment_id: Option<Uuid>,
-    pub baseline_at: Option<Ts>,
-    pub checked_at: Option<Ts>,
-    /// It matched more than saved_searches::SEEN_CAP companies, so it isn't watched.
-    pub too_broad: bool,
-    pub opened_at: Option<Ts>,
     pub created_at: Ts,
 }

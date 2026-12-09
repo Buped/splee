@@ -46,13 +46,6 @@ pub(super) fn parse_spreadsheet(bytes: Vec<u8>) -> AppResult<Csv> {
     read_sheet(bytes).map(|(_, csv)| csv)
 }
 
-/// A spreadsheet's header, and its rows with the blank ones below the header that `parse_spreadsheet` skips put back, for a
-/// file that goes back with every row where it was. Only for spreadsheets, since a CSV row can span lines. Errs past `max` rows.
-pub(super) fn parse_spreadsheet_with_blank_rows(bytes: Vec<u8>, max: usize) -> AppResult<(Vec<String>, Vec<Vec<String>>)> {
-    let (header_line, csv) = read_sheet(bytes)?;
-    Ok((csv.headers, with_blank_rows(header_line, csv.rows, max)?))
-}
-
 /// The sheet as `parse_spreadsheet` reads it, and the header's row number.
 fn read_sheet(bytes: Vec<u8>) -> AppResult<(usize, Csv)> {
     let unreadable = |e: &dyn std::fmt::Display| AppError::BadRequest(format!("Couldn't read the spreadsheet: {e}"));
@@ -76,20 +69,6 @@ fn read_sheet(bytes: Vec<u8>) -> AppResult<(usize, Csv)> {
     Ok((header_line, Csv { headers, rows: rows.collect() }))
 }
 
-/// The rows below the header with blank ones in the gaps of their row numbers, so each lands where it was in the file.
-fn with_blank_rows(header_line: usize, rows: Vec<(usize, Vec<String>)>, max: usize) -> AppResult<Vec<Vec<String>>> {
-    let span = rows.last().map_or(0, |(last, _)| last - header_line);
-    if span > max {
-        return Err(AppError::BadRequest(format!("It has {span} rows. Split it into parts of up to {max}")));
-    }
-    let mut out = Vec::with_capacity(span);
-    for (line, cells) in rows {
-        out.resize(line - header_line - 1, Vec::new());
-        out.push(cells);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,20 +83,5 @@ mod tests {
         let csv = parse_csv(b"\nemail\ra@x.example\r\rb@x.example\r\"c\r\nd\"\re@x.example\r\r").unwrap();
         let lines: Vec<_> = csv.rows.iter().map(|(line, cells)| (*line, cells[0].as_str())).collect();
         assert_eq!(lines, [(3, "a@x.example"), (5, "b@x.example"), (6, "c\r\nd"), (8, "e@x.example")]);
-    }
-
-    #[test]
-    fn a_blank_row_between_two_comes_back_in_its_place() {
-        // The fixture has a blank row 1, the header on row 2, rows 3 and 5, and a blank row 4.
-        let (_, rows) = parse_spreadsheet_with_blank_rows(include_bytes!("testdata/leads.xlsx").to_vec(), 10).unwrap();
-        assert_eq!(rows.iter().map(|r| r.first().map_or("", String::as_str)).collect::<Vec<_>>(), ["ada@acme.com", "", "bob@acme.com"]);
-    }
-
-    #[test]
-    fn a_blank_row_under_the_header_comes_back_and_counts() {
-        let first = |rows: Vec<Vec<String>>| rows.iter().map(|r| r.first().cloned().unwrap_or_default()).collect::<Vec<_>>();
-        assert_eq!(first(with_blank_rows(1, vec![(3, vec!["q".into()])], 10).unwrap()), ["", "q"]);
-        assert_eq!(with_blank_rows(1, vec![(11, vec![])], 10).unwrap().len(), 10);
-        assert!(with_blank_rows(1, vec![(12, vec![])], 10).is_err(), "11 rows below the header");
     }
 }

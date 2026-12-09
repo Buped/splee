@@ -8,7 +8,6 @@ use uuid::Uuid;
 
 use super::{util_input, util_scope};
 use crate::agent::{self, kind};
-use crate::audit::{self, Target, Who};
 use crate::auth::Auth;
 use crate::error::{AppError, AppResult};
 use crate::models::{Segment, Ts};
@@ -141,22 +140,22 @@ pub(super) struct SegmentBody {
     /// "lead" (the default) for each lead's own language, or a code from language::LANGUAGES.
     language: Option<String>,
     /// The campaign's own daily limit, where null takes it off and leaves out keeps it.
-    #[serde(default, deserialize_with = "crate::deals::nullable")]
+    #[serde(default, deserialize_with = "crate::routes::util_input::nullable")]
     daily_limit: Option<Option<i32>>,
     /// The campaign's own follow-ups, where null goes back to the project's and leaves out keeps them.
-    #[serde(default, deserialize_with = "crate::deals::nullable")]
+    #[serde(default, deserialize_with = "crate::routes::util_input::nullable")]
     follow_ups: Option<Option<Value>>,
     /// The campaign's own send days and hours, where null goes back to the project's and leaves out keeps them.
-    #[serde(default, deserialize_with = "crate::deals::nullable")]
+    #[serde(default, deserialize_with = "crate::routes::util_input::nullable")]
     send_hours: Option<Option<SendHoursBody>>,
     /// When the campaign starts itself, where null cancels it and leaves out keeps it.
-    #[serde(default, deserialize_with = "crate::deals::nullable")]
+    #[serde(default, deserialize_with = "crate::routes::util_input::nullable")]
     start_at: Option<Option<Ts>>,
     /// When the campaign pauses itself, where null cancels it and leaves out keeps it.
-    #[serde(default, deserialize_with = "crate::deals::nullable")]
+    #[serde(default, deserialize_with = "crate::routes::util_input::nullable")]
     pause_at: Option<Option<Ts>>,
     /// The mailboxes its first emails go out from, where null goes back to the project's and leaves out keeps them.
-    #[serde(default, deserialize_with = "crate::deals::nullable")]
+    #[serde(default, deserialize_with = "crate::routes::util_input::nullable")]
     mailbox_ids: Option<Option<Vec<Uuid>>>,
 }
 
@@ -225,14 +224,6 @@ pub(super) fn check_language(language: &str) -> AppResult<()> {
 }
 
 impl SegmentBody {
-    pub(super) fn from_prompt(prompt: String, language: Option<String>) -> Self {
-        Self { prompt: Some(prompt), language, ..Default::default() }
-    }
-
-    /// A campaign for a lead list the caller brings (POST /v1/campaigns/import), so no agent fills in its targeting.
-    pub(super) fn imported(name: String, angle: String, language: Option<String>) -> Self {
-        Self { name: Some(name), angle: Some(angle), language, ..Default::default() }
-    }
 
     fn validate(&self) -> AppResult<()> {
         if let Some(icon) = &self.icon {
@@ -380,9 +371,9 @@ async fn update(
         ensure_not_archived(&segment)?;
     }
     let status = body.status.as_deref().unwrap_or(&segment.status);
-    let (set, start_at, by_user, by_key) = start_columns(&segment, status, (&auth).into(), body.start_at)?;
+    let (set, start_at) = start_columns(&segment, status, body.start_at)?;
     let starts = if set { start_at } else { segment.start_at };
-    let (pausing, pause_at, pause_user, pause_key) = pause_columns(&segment, status, starts, set, (&auth).into(), body.pause_at)?;
+    let (pausing, pause_at) = pause_columns(&segment, status, starts, set, body.pause_at)?;
     let mailbox_ids = check_mailboxes(&state.db, auth.org_id, body.mailbox_ids).await?;
     let segment = sqlx::query_as::<_, Segment>(&format!(
         "update segments set
@@ -406,11 +397,11 @@ async fn update(
            send_start_hour = case when $20 then $22 else send_start_hour end,
            send_end_hour = case when $20 then $23 else send_end_hour end,
            {},
-           mailbox_ids = case when $28 then $29 else mailbox_ids end,
+           mailbox_ids = case when $26 then $27 else mailbox_ids end,
            {}
          where id = $1 returning *",
         set_start(24, "coalesce($7, status)"),
-        set_pause(30),
+        set_pause(28),
     ))
     .bind(segment.id)
     .bind(body.name.as_deref().map(str::trim))
@@ -437,14 +428,10 @@ async fn update(
     .bind(end)
     .bind(set)
     .bind(start_at)
-    .bind(by_user)
-    .bind(by_key)
     .bind(mailbox_ids.is_some())
     .bind(mailbox_ids.flatten())
     .bind(pausing)
     .bind(pause_at)
-    .bind(pause_user)
-    .bind(pause_key)
     .fetch_one(&state.db)
     .await?;
     Ok(Json(one_with_stats(&state.db, &segment).await?))
@@ -593,15 +580,15 @@ pub(super) async fn start_write_emails(db: &PgPool, org_id: Uuid, segment: &Segm
 
 async fn start(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<Value>> {
     let segment: Segment = util_scope::load(&state.db, "segments", id, auth.org_id).await?;
-    launch(&state.db, &auth, &segment).await?;
+    launch(&state.db, &segment).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
-/// What a PATCH's start_at sets: whether it changes, then start_at and the member or API key asking, all None to cancel. Left
+/// What a PATCH's start_at sets: whether it changes, then start_at, None to cancel. Left
 /// out (the outer None) changes nothing. A campaign the PATCH leaves sending (`status`) has nothing to start, and an archived
 /// one is refused like its Start button. set_start writes them in the PATCH's update.
-pub(super) fn start_columns(segment: &Segment, status: &str, who: Who, start_at: Option<Option<Ts>>) -> AppResult<ScheduleColumns> {
-    let Some(start_at) = start_at else { return Ok((false, None, None, None)) };
+pub(super) fn start_columns(segment: &Segment, status: &str, start_at: Option<Option<Ts>>) -> AppResult<ScheduleColumns> {
+    let Some(start_at) = start_at else { return Ok((false, None)) };
     if let Some(at) = start_at {
         ensure_not_archived(segment)?;
         if matches!(status, "working" | "scaling") {
@@ -609,7 +596,7 @@ pub(super) fn start_columns(segment: &Segment, status: &str, who: Who, start_at:
         }
         within_a_year(at, "start")?;
     }
-    Ok((true, start_at, start_at.and(who.user_id()), start_at.and(who.key_id())))
+    Ok((true, start_at))
 }
 
 /// What a PATCH's pause_at sets, like start_columns. Only a campaign the PATCH leaves sending (`status`), or one that starts
@@ -621,7 +608,6 @@ pub(super) fn pause_columns(
     status: &str,
     starts: Option<Ts>,
     start_changed: bool,
-    who: Who,
     pause_at: Option<Option<Ts>>,
 ) -> AppResult<ScheduleColumns> {
     let sending = matches!(status, "working" | "scaling");
@@ -631,8 +617,8 @@ pub(super) fn pause_columns(
             (Some(start), Some(pause)) if pause <= start => Err(AppError::BadRequest("Pick a time to start before it pauses".into())),
             // Cancelling the start of a campaign that isn't sending takes its pause with it, so a later Start doesn't inherit
             // one the page no longer shows beside Start.
-            (None, Some(_)) if start_changed && !sending => Ok((true, None, None, None)),
-            _ => Ok((false, None, None, None)),
+            (None, Some(_)) if start_changed && !sending => Ok((true, None)),
+            _ => Ok((false, None)),
         };
     };
     if let Some(at) = pause_at {
@@ -644,7 +630,7 @@ pub(super) fn pause_columns(
             _ => {}
         }
     }
-    Ok((true, pause_at, pause_at.and(who.user_id()), pause_at.and(who.key_id())))
+    Ok((true, pause_at))
 }
 
 fn within_a_year(at: Ts, what: &str) -> AppResult<()> {
@@ -655,35 +641,27 @@ fn within_a_year(at: Ts, what: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Whether a schedule changes, then its time and the member or API key asking, all None to cancel.
-pub(super) type ScheduleColumns = (bool, Option<Ts>, Option<Uuid>, Option<Uuid>);
+/// Whether a schedule changes, then its time, None to cancel.
+pub(super) type ScheduleColumns = (bool, Option<Ts>);
 
 /// SQL for an update that writes start_columns, bound in order from parameter `$n`. `status` is the status the update leaves:
 /// a campaign left sending has nothing to start, like after Start. start_columns checked the status as loaded, and this also
 /// covers a Start or a schedule that another request committed in between.
 pub(super) fn set_start(n: usize, status: &str) -> String {
-    let (to, user, key) = (n + 1, n + 2, n + 3);
+    let to = n + 1;
     let sends = format!("{status} in ('working', 'scaling')");
-    format!(
-        "start_at = case when {sends} then null when ${n} then ${to} else start_at end,
-         start_by_user = case when {sends} then null when ${n} then ${user} else start_by_user end,
-         start_by_key = case when {sends} then null when ${n} then ${key} else start_by_key end"
-    )
+    format!("start_at = case when {sends} then null when ${n} then ${to} else start_at end")
 }
 
 /// SQL for an update that writes pause_columns, bound in order from parameter `$n`.
 pub(super) fn set_pause(n: usize) -> String {
-    let (to, user, key) = (n + 1, n + 2, n + 3);
-    format!(
-        "pause_at = case when ${n} then ${to} else pause_at end,
-         pause_by_user = case when ${n} then ${user} else pause_by_user end,
-         pause_by_key = case when ${n} then ${key} else pause_by_key end"
-    )
+    let to = n + 1;
+    format!("pause_at = case when ${n} then ${to} else pause_at end")
 }
 
-/// The campaign, its organization, and the time and member or API key of the schedule it had.
+/// The campaign and the time of the schedule it had.
 /// And for a start, whether its pause had passed too.
-type Due = (Uuid, Uuid, Ts, Option<Uuid>, Option<Uuid>, bool);
+type Due = (Uuid, Ts, bool);
 
 /// Claims the campaigns whose `{which}_at` (start or pause) has come by clearing it, so two servers can't both act on one.
 /// A pause waits while a start is still due. A start whose pause has passed too, its whole window gone while nothing ran,
@@ -693,29 +671,21 @@ async fn claim_due(db: &PgPool, which: &str) -> sqlx::Result<Vec<Due>> {
         ("and start_at is null", "false", String::new())
     } else {
         let clear = |col: &str| format!(", {col} = case when due.lapsed then null else s.{col} end");
-        ("", "coalesce(pause_at <= now(), false)", ["pause_at", "pause_by_user", "pause_by_key"].map(clear).concat())
+        ("", "coalesce(pause_at <= now(), false)", ["pause_at"].map(clear).concat())
     };
     sqlx::query_as(&format!(
-        "with due as (select id, {which}_at as at, {which}_by_user as by_user, {which}_by_key as by_key, {lapsed} as lapsed
+        "with due as (select id, {which}_at as at, {lapsed} as lapsed
                       from segments where {which}_at <= now() {waits} for update skip locked)
-         update segments s set {which}_at = null, {which}_by_user = null, {which}_by_key = null {also} from due, projects p
-         where s.id = due.id and p.id = s.project_id returning s.id, p.org_id, due.at, due.by_user, due.by_key, due.lapsed"
+         update segments s set {which}_at = null {also} from due
+         where s.id = due.id returning s.id, due.at, due.lapsed"
     ))
     .fetch_all(db)
     .await
 }
 
 /// Puts back a claimed schedule whose action failed, for the next minute, unless it was set again meanwhile.
-async fn unclaim(db: &PgPool, which: &str, (id, _, at, user, key, _): Due) -> sqlx::Result<()> {
-    sqlx::query(&format!(
-        "update segments set {which}_at = $2, {which}_by_user = $3, {which}_by_key = $4 where id = $1 and {which}_at is null"
-    ))
-    .bind(id)
-    .bind(at)
-    .bind(user)
-    .bind(key)
-    .execute(db)
-    .await?;
+async fn unclaim(db: &PgPool, which: &str, (id, at, _): Due) -> sqlx::Result<()> {
+    sqlx::query(&format!("update segments set {which}_at = $2 where id = $1 and {which}_at is null")).bind(id).bind(at).execute(db).await?;
     Ok(())
 }
 
@@ -725,11 +695,11 @@ pub async fn run_scheduled(db: &PgPool) -> anyhow::Result<()> {
     pause_scheduled(db).await
 }
 
-/// Starts each campaign whose start_at has come, as its Start button would, in the name of whoever set it. A campaign that's
+/// Starts each campaign whose start_at has come, as its Start button would. A campaign that's
 /// sending or archived by then is left as it is.
 pub async fn start_scheduled(db: &PgPool) -> anyhow::Result<()> {
     for due in claim_due(db, "start").await? {
-        let (id, org_id, _, user, key, lapsed) = due;
+        let (id, _, lapsed) = due;
         // Its window passed while nothing ran, after downtime say, so it stays as it is rather than send with no end.
         if lapsed {
             continue;
@@ -737,7 +707,7 @@ pub async fn start_scheduled(db: &PgPool) -> anyhow::Result<()> {
         // Deleted since it was claimed, or started or archived by hand.
         let segment: Option<Segment> = sqlx::query_as("select * from segments where id = $1").bind(id).fetch_optional(db).await?;
         let Some(segment) = segment.filter(|s| !running(s) && s.archived_at.is_none()) else { continue };
-        if let Err(e) = launch(db, Who::stored(org_id, user, key), &segment).await {
+        if let Err(e) = launch(db, &segment).await {
             tracing::error!(error = ?e, segment_id = %id, "could not start a scheduled campaign");
             unclaim(db, "start", due).await?;
         }
@@ -745,14 +715,14 @@ pub async fn start_scheduled(db: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Pauses each campaign whose pause_at has come, as its Pause button would, in the name of whoever set it. A campaign that
+/// Pauses each campaign whose pause_at has come, as its Pause button would. A campaign that
 /// isn't sending by then, paused or archived by hand, is left as it is.
 pub async fn pause_scheduled(db: &PgPool) -> anyhow::Result<()> {
     for due in claim_due(db, "pause").await? {
-        let (id, org_id, _, user, key, _) = due;
+        let (id, _, _) = due;
         let segment: Option<Segment> = sqlx::query_as("select * from segments where id = $1").bind(id).fetch_optional(db).await?;
         let Some(segment) = segment.filter(|s| running(s) && s.archived_at.is_none()) else { continue };
-        if let Err(e) = hold(db, Who::stored(org_id, user, key), &segment).await {
+        if let Err(e) = hold(db, &segment).await {
             tracing::error!(error = ?e, segment_id = %id, "could not pause a scheduled campaign");
             unclaim(db, "pause", due).await?;
         }
@@ -766,7 +736,7 @@ pub(super) fn running(segment: &Segment) -> bool {
 }
 
 /// The campaign's Start button: it sends, and its drafts are approved. POST /v1/campaigns/{id}/start calls it too.
-pub(super) async fn launch(db: &PgPool, who: impl Into<Who>, segment: &Segment) -> AppResult<()> {
+pub(super) async fn launch(db: &PgPool, segment: &Segment) -> AppResult<()> {
     let mut tx = db.begin().await?;
     // Checked in the update, so an archive that lands after the campaign was loaded still wins.
     let started =
@@ -795,19 +765,17 @@ pub(super) async fn launch(db: &PgPool, who: impl Into<Who>, segment: &Segment) 
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    let details = json!({ "project_id": segment.project_id, "emails_queued": lead_ids.len() });
-    audit::record(db, who, "campaign.launched", Target::new("campaign", segment.id, &segment.name), details).await;
     Ok(())
 }
 
 async fn pause(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<Value>> {
     let segment: Segment = util_scope::load(&state.db, "segments", id, auth.org_id).await?;
-    hold(&state.db, &auth, &segment).await?;
+    hold(&state.db, &segment).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 /// The campaign's Pause button: its unsent emails go back to drafts until it starts again. POST /v1/campaigns/{id}/stop calls it too.
-pub(super) async fn hold(db: &PgPool, who: impl Into<Who>, segment: &Segment) -> AppResult<()> {
+pub(super) async fn hold(db: &PgPool, segment: &Segment) -> AppResult<()> {
     let mut tx = db.begin().await?;
     sqlx::query(&format!("update segments set status = 'paused', {CANCEL_PAUSE} where id = $1")).bind(segment.id).execute(&mut *tx).await?;
     // Manual and auto replies are answers to real people, so pausing a campaign leaves them queued.
@@ -828,15 +796,13 @@ pub(super) async fn hold(db: &PgPool, who: impl Into<Who>, segment: &Segment) ->
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    let details = json!({ "project_id": segment.project_id, "emails_held": lead_ids.len() });
-    audit::record(db, who, "campaign.paused", Target::new("campaign", segment.id, &segment.name), details).await;
     Ok(())
 }
 
 /// Starting or archiving a campaign takes back its scheduled start.
-const CANCEL_START: &str = "start_at = null, start_by_user = null, start_by_key = null";
+const CANCEL_START: &str = "start_at = null";
 /// Pausing or archiving it takes back its scheduled pause. A start, by hand or scheduled, keeps it.
-const CANCEL_PAUSE: &str = "pause_at = null, pause_by_user = null, pause_by_key = null";
+const CANCEL_PAUSE: &str = "pause_at = null";
 
 fn archived_error() -> AppError {
     AppError::Conflict("This campaign is archived. Unarchive it first.".into())
@@ -848,20 +814,19 @@ fn ensure_not_archived(segment: &Segment) -> AppResult<()> {
 
 async fn archive_route(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<SegmentWithStats>> {
     let segment: Segment = util_scope::load(&state.db, "segments", id, auth.org_id).await?;
-    archive(&state.db, &auth, &segment).await?;
+    archive(&state.db, &segment).await?;
     Ok(Json(one_with_stats(&state.db, &segment).await?))
 }
 
 async fn unarchive_route(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<SegmentWithStats>> {
     let segment: Segment = util_scope::load(&state.db, "segments", id, auth.org_id).await?;
-    unarchive(&state.db, &auth, &segment).await?;
+    unarchive(&state.db, &segment).await?;
     Ok(Json(one_with_stats(&state.db, &segment).await?))
 }
 
 /// Pauses the campaign and takes it out of the lists that add leads or send. Its leads, emails and stats stay, and replies
 /// to its emails still reach the inbox. Archiving it again changes nothing. POST /v1/campaigns/{id}/archive calls it too.
-pub(super) async fn archive(db: &PgPool, who: impl Into<Who>, segment: &Segment) -> AppResult<()> {
-    let who = who.into();
+pub(super) async fn archive(db: &PgPool, segment: &Segment) -> AppResult<()> {
     // Archived before it's held, so a Start in between is refused rather than sending again. The status is the row's as it
     // is archived, not as it was loaded, since a Start may have landed in between.
     let status: Option<String> =
@@ -872,21 +837,14 @@ pub(super) async fn archive(db: &PgPool, who: impl Into<Who>, segment: &Segment)
     let Some(status) = status else { return Ok(()) };
     // A draft campaign can hold emails approved one at a time, which the sender would still send, so it's held too.
     if status != "paused" {
-        hold(db, who, segment).await?;
+        hold(db, segment).await?;
     }
-    let target = Target::new("campaign", segment.id, &segment.name);
-    audit::record(db, who, "campaign.archived", target, json!({ "project_id": segment.project_id })).await;
     Ok(())
 }
 
 /// Brings the campaign back to the lists, paused. It only sends once someone starts it.
-pub(super) async fn unarchive(db: &PgPool, who: impl Into<Who>, segment: &Segment) -> AppResult<()> {
-    let unarchived =
-        sqlx::query("update segments set archived_at = null where id = $1 and archived_at is not null").bind(segment.id).execute(db).await?;
-    if unarchived.rows_affected() > 0 {
-        let target = Target::new("campaign", segment.id, &segment.name);
-        audit::record(db, who, "campaign.unarchived", target, json!({ "project_id": segment.project_id })).await;
-    }
+pub(super) async fn unarchive(db: &PgPool, segment: &Segment) -> AppResult<()> {
+    sqlx::query("update segments set archived_at = null where id = $1 and archived_at is not null").bind(segment.id).execute(db).await?;
     Ok(())
 }
 
@@ -937,8 +895,8 @@ mod tests {
             .fetch_one(&db)
             .await
             .unwrap();
-        let state = crate::autopilot::tests::state(db.clone());
-        let auth = |org_id| Auth { user_id: Uuid::new_v4(), org_id, role: "member".into(), token_hash: String::new() };
+        let state = crate::state::tests::state(db.clone());
+        let auth = |org_id| Auth { user_id: Uuid::new_v4(), org_id };
 
         // A new project starts paused, which holds the campaign before anything else.
         let Json(read) = get_send_state(State(state.clone()), auth(ours), Path(segment)).await.unwrap();
@@ -965,9 +923,9 @@ mod tests {
         let project: Uuid = sqlx::query_scalar("insert into projects (org_id, name) values ($1, 'P') returning id").bind(ours).fetch_one(&db).await.unwrap();
         let segment: Uuid =
             sqlx::query_scalar("insert into segments (project_id, name) values ($1, 'C') returning id").bind(project).fetch_one(&db).await.unwrap();
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let patch = |body: serde_json::Value| {
-            let auth = Auth { user_id: Uuid::new_v4(), org_id: ours, role: "member".into(), token_hash: String::new() };
+            let auth = Auth { user_id: Uuid::new_v4(), org_id: ours };
             update(State(state.clone()), auth, Path(segment), Json(serde_json::from_value(body).unwrap()))
         };
         let bad = |r: Result<_, AppError>| match r {
@@ -1008,7 +966,7 @@ mod tests {
         };
         let (lapsed, open) = (campaign(-1).await.unwrap(), campaign(1).await.unwrap());
 
-        let mut claimed: Vec<(Uuid, bool)> = claim_due(&db, "start").await.unwrap().into_iter().map(|d| (d.0, d.5)).collect();
+        let mut claimed: Vec<(Uuid, bool)> = claim_due(&db, "start").await.unwrap().into_iter().map(|d| (d.0, d.2)).collect();
         claimed.sort_by_key(|(id, _)| *id != lapsed);
         assert_eq!(claimed, [(lapsed, true), (open, false)]);
         pause_scheduled(&db).await.unwrap();

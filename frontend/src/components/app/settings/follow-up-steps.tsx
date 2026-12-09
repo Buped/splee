@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowDown, ArrowUp, Phone, Plus, Repeat, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Plus, Repeat, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { NumberInput, Switch, Textarea } from "@/components/ui/form";
 import { Card, EmptyState } from "@/components/ui/misc";
@@ -17,33 +17,23 @@ export function delayProblem(steps: { delay_days: number }[]): string | null {
     : null;
 }
 
-/** Add follow-up and Add call, each a step after the last, as many days after it as the last one was. */
+/** Add follow-up, a step after the last, as many days after it as the last one was. */
 export function AddStepButtons({ steps, onChange }: { steps: FollowUp[]; onChange: (steps: FollowUp[]) => void }) {
   const delay_days = steps.at(-1)?.delay_days ?? 3;
   return (
-    <>
-      <Button
-        variant="outline"
-        size="sm"
-        onClick={() => onChange([...steps, { delay_days, enabled: true, instructions: "" }])}
-        disabled={steps.length >= MAX_STEPS}
-      >
-        <Plus className="size-4" /> Add follow-up
-      </Button>
-      <Button
-        variant="outline"
-        size="sm"
-        onClick={() => onChange([...steps, { kind: "call", delay_days, enabled: true, instructions: "" }])}
-        disabled={steps.length >= MAX_STEPS}
-      >
-        <Phone className="size-4" /> Add call
-      </Button>
-    </>
+    <Button
+      variant="outline"
+      size="sm"
+      onClick={() => onChange([...steps, { delay_days, enabled: true, instructions: "" }])}
+      disabled={steps.length >= MAX_STEPS}
+    >
+      <Plus className="size-4" /> Add follow-up
+    </Button>
   );
 }
 
 /** A sequence after the first email, the project's on the Follow-ups page or a campaign's own on its page. Each step is a
- *  follow-up email or a call, switched on or off, moved, removed, and given instructions. */
+ *  follow-up email, switched on or off, moved, removed, and given instructions. */
 export function FollowUpSteps({ steps, onChange }: { steps: FollowUp[]; onChange: (steps: FollowUp[]) => void }) {
   const patch = (i: number, p: Partial<FollowUp>) => onChange(steps.map((f, j) => (j === i ? { ...f, ...p } : f)));
   const move = (i: number, to: number) => {
@@ -75,13 +65,7 @@ export function FollowUpSteps({ steps, onChange }: { steps: FollowUp[]; onChange
           <Card className={cn("p-4 shadow-none ring-1 ring-border", !f.enabled && "bg-muted")}>
             <div className="flex flex-wrap items-center gap-3">
               <Switch checked={f.enabled} onChange={(enabled) => patch(i, { enabled })} label={`Enable step ${i + 1}`} />
-              {f.kind === "call" ? (
-                <span className="flex items-center gap-1.5 font-medium">
-                  <Phone className="size-4 text-muted-foreground" /> Call {i + 1}
-                </span>
-              ) : (
-                <span className="font-medium">Follow-up {i + 1}</span>
-              )}
+              <span className="font-medium">Follow-up {i + 1}</span>
               <span className="flex items-center gap-2 text-sm text-muted-foreground">
                 after
                 <NumberInput
@@ -110,11 +94,7 @@ export function FollowUpSteps({ steps, onChange }: { steps: FollowUp[]; onChange
             <Textarea
               value={f.instructions}
               onChange={(e) => patch(i, { instructions: e.target.value })}
-              placeholder={
-                f.kind === "call"
-                  ? "Optional: what to talk about on the call, e.g. ask how they book appointments today."
-                  : "Optional: what this follow-up should say, e.g. share a case study, or ask if someone else handles this."
-              }
+              placeholder="Optional: what this follow-up should say, e.g. share a case study, or ask if someone else handles this."
               className="mt-3 min-h-[calc(2lh+1.125rem)] bg-card field-sizing-content"
             />
           </Card>

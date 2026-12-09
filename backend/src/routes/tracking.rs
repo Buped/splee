@@ -15,13 +15,12 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use super::demo::client_ip;
 use crate::auth::Auth;
+use crate::crypto;
 use crate::error::{AppError, AppResult};
 use crate::models::Ts;
 use crate::state::AppState;
 use crate::tracking::{self, Hit};
-use crate::visitors::{self, Kind};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -32,8 +31,16 @@ pub fn router() -> Router<AppState> {
         .route("/tracking-domains/check", post(check))
 }
 
-/// Hits a minute from one address that get stored. Past it the redirect still works, so a person never sees an error.
-const PER_IP: u32 = 120;
+/// The visitor's address: the last X-Forwarded-For entry, which the HTTPS proxy in front saw and a client can't choose, else the TCP peer.
+fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .map(|ip| ip.trim().to_string())
+        .filter(|ip| !ip.is_empty())
+        .unwrap_or_else(|| peer.ip().to_string())
+}
 
 fn hit(state: &AppState, headers: &HeaderMap, peer: SocketAddr, method: &Method, kind: &'static str, email_id: Uuid, link_token: Option<String>) -> Hit {
     let ip: Option<IpAddr> = client_ip(headers, peer).parse().ok();
@@ -44,32 +51,24 @@ fn hit(state: &AppState, headers: &HeaderMap, peer: SocketAddr, method: &Method,
         head: method == Method::HEAD,
         user_agent: headers.get(USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string(),
         ip,
-        ip_hash: ip.map(|ip| visitors::ip_hash(&state.cfg.app_secret, ip)).unwrap_or_default(),
+        ip_hash: ip.map(|ip| crypto::keyed_hash(&state.cfg.app_secret, "visitor-ip", &ip.to_string())).unwrap_or_default(),
         at: Utc::now(),
     }
 }
 
-/// Stores the hit in the background, so the redirect or pixel never waits on the network lookup.
+/// Stores the hit in the background, so the redirect or pixel never waits on the database.
 fn keep(state: &AppState, hit: Hit) {
-    if !visitors::allow(&format!("track:{}", hit.ip_hash), PER_IP) {
-        return;
-    }
     let state = state.clone();
     tokio::spawn(async move {
         let result = async {
             let Some(id) = tracking::begin(&state.db, &hit).await? else { return anyhow::Ok(()) };
-            let network = match hit.ip {
-                Some(ip) => visitors::network_kind(&state, ip).await.unwrap_or(Kind::Unknown),
-                None => Kind::Unknown,
-            };
-            tracking::finish(&state.db, id, &hit, network).await?;
+            tracking::finish(&state.db, id, &hit).await?;
             // A click up to BURST after this one has been stored by now, if only as pending.
             let settled = hit.at + tracking::BURST + std::time::Duration::from_secs(1);
             if let Ok(wait) = (settled - Utc::now()).to_std() {
                 tokio::time::sleep(wait).await;
             }
-            tracking::burst(&state.db, id).await?;
-            tracking::announce(&state, id).await
+            tracking::burst(&state.db, id).await
         }
         .await;
         if let Err(e) = result {
@@ -179,14 +178,13 @@ async fn check(State(state): State<AppState>, auth: Auth, Json(body): Json<Check
 
 #[cfg(test)]
 mod tests {
-    use axum::extract::{Path, Query, State};
-    use axum::{Json, Router};
+    use axum::extract::{Query, State};
+    use axum::Router;
     use reqwest::StatusCode;
     use sqlx::PgPool;
     use uuid::Uuid;
 
     use super::*;
-    use crate::auth::ApiKeyAuth;
 
     async fn serve(state: AppState) -> String {
         let app = Router::new().nest("/api", router()).with_state(state);
@@ -236,7 +234,7 @@ mod tests {
     #[sqlx::test]
     #[ignore = "needs Postgres"]
     async fn clicks_redirect_only_to_the_stored_link_and_the_pixel_is_a_gif(db: PgPool) {
-        let base = serve(crate::autopilot::tests::state(db.clone())).await;
+        let base = serve(crate::state::tests::state(db.clone())).await;
         sent_email(&db, "acme").await;
         let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
         let browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
@@ -265,7 +263,7 @@ mod tests {
     #[sqlx::test]
     #[ignore = "needs Postgres"]
     async fn only_verified_tracking_hosts_get_certificates(db: PgPool) {
-        let state = crate::autopilot::tests::state(db.clone());
+        let state = crate::state::tests::state(db.clone());
         let (org, _, _) = sent_email(&db, "acme").await;
         sqlx::query("insert into tracking_domains (org_id, domain, host, verified_at) values ($1, 'getacme.example', 'track.getacme.example', now()),
                      ($1, 'tryacme.example', 'track.tryacme.example', null)")
@@ -277,37 +275,5 @@ mod tests {
         assert_eq!(ask("Track.GetAcme.example.").await.unwrap(), StatusCode::OK);
         assert_eq!(ask("track.tryacme.example").await.unwrap(), StatusCode::NOT_FOUND);
         assert_eq!(ask("getacme.example").await.unwrap(), StatusCode::NOT_FOUND);
-    }
-
-    #[sqlx::test]
-    #[ignore = "needs Postgres"]
-    async fn the_api_lists_counted_events_of_the_callers_organization_only(db: PgPool) {
-        let state = crate::autopilot::tests::state(db.clone());
-        let (ours, project, email) = sent_email(&db, "acme").await;
-        let (theirs, their_project, their_email) = sent_email(&db, "globex").await;
-        for (project, email, link, reason) in
-            [(project, email, Some("acme-link"), None), (project, email, None, Some("scanner_agent")), (their_project, their_email, None, None)]
-        {
-            sqlx::query(
-                "insert into tracking_hits (project_id, email_id, lead_id, kind, link_token, filter_reason)
-                 select $1, $2, lead_id, case when $3::text is null then 'open' else 'click' end, $3, $4 from email_messages where id = $2",
-            )
-            .bind(project)
-            .bind(email)
-            .bind(link)
-            .bind(reason)
-            .execute(&db)
-            .await
-            .unwrap();
-        }
-        let list = |org: Uuid, project: Uuid| {
-            super::super::api_v1::email_events(State(state.clone()), ApiKeyAuth::org(org), Path(project), Query(serde_json::from_str("{}").unwrap()))
-        };
-        let Json(events) = list(ours, project).await.unwrap();
-        let events = serde_json::to_value(events).unwrap();
-        assert_eq!(events.as_array().unwrap().len(), 1);
-        assert_eq!((events[0]["event"].as_str(), events[0]["url"].as_str()), (Some("email.clicked"), Some("https://acme.example/pricing?ref=email")));
-        assert!(matches!(list(theirs, project).await, Err(AppError::NotFound)));
-        assert_eq!(list(theirs, their_project).await.unwrap().0.len(), 1);
     }
 }

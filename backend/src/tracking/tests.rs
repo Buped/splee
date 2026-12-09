@@ -7,13 +7,13 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::*;
-use crate::visitors::Kind;
+use crate::models::Lead;
 
 const BASE: &str = "https://track.getacme.example";
 
 /// The test config's PUBLIC_URL and unsubscribe address are both http://localhost:3349.
 fn lazy_state() -> AppState {
-    crate::autopilot::tests::state(PgPool::connect_lazy("postgres://localhost/unused").unwrap())
+    crate::state::tests::state(PgPool::connect_lazy("postgres://localhost/unused").unwrap())
 }
 
 #[tokio::test]
@@ -63,13 +63,12 @@ fn the_pixel_is_a_1x1_gif() {
 }
 
 #[test]
-fn scanners_head_requests_early_hits_gateways_and_clouds_are_filtered() {
+fn scanners_head_requests_early_hits_and_gateways_are_filtered() {
     let sent = Utc::now() - Duration::hours(1);
     let person = Seen {
         head: false,
         user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
         ip: "81.2.69.160".parse().ok(),
-        network: Kind::Isp,
         at: Utc::now(),
     };
     assert_eq!(filter_reason(&person, Some(sent)), None);
@@ -78,7 +77,7 @@ fn scanners_head_requests_early_hits_gateways_and_clouds_are_filtered() {
     assert_eq!(filter_reason(&gmail, Some(sent)), None);
 
     let reason = |seen: Seen| filter_reason(&seen, Some(sent));
-    let base = || Seen { head: false, user_agent: person.user_agent, ip: person.ip, network: Kind::Isp, at: Utc::now() };
+    let base = || Seen { head: false, user_agent: person.user_agent, ip: person.ip, at: Utc::now() };
     assert_eq!(reason(Seen { head: true, ..base() }), Some("head_request"));
     assert_eq!(filter_reason(&base(), Some(Utc::now() - Duration::seconds(30))), Some("too_soon"));
     for agent in ["Mozilla/5.0 (compatible; Barracuda Sentinel)", "Slackbot-LinkExpanding 1.0", "python-requests/2.31", "SkypeUriPreview Preview/0.5", ""] {
@@ -88,16 +87,10 @@ fn scanners_head_requests_early_hits_gateways_and_clouds_are_filtered() {
         assert_eq!(reason(Seen { ip: ip.parse().ok(), ..base() }), Some("security_gateway"), "{ip}");
     }
     assert_eq!(reason(Seen { ip: "40.106.0.1".parse().ok(), ..base() }), None);
-    assert_eq!(reason(Seen { network: Kind::Hosting, ..base() }), Some("cloud"));
-    // A VPN or a phone network is a person.
-    assert_eq!(reason(Seen { network: Kind::Vpn, ..base() }), None);
 }
 
 #[test]
-fn links_are_named_by_their_last_path_part() {
-    assert_eq!(link_name("https://www.acme.example/pricing?ref=email"), "pricing");
-    assert_eq!(link_name("https://acme.example/blog/case-studies/"), "case studies");
-    assert_eq!(link_name("https://acme.example/"), "acme.example");
+fn links_are_labelled_and_a_tracking_host_is_found() {
     assert_eq!(link_label("https://www.acme.example/pricing/?ref=email"), "acme.example/pricing");
     assert_eq!(cname_target("https://app.splee.example/"), Some("app.splee.example".into()));
     assert_eq!(cname_target("http://localhost:3333"), None);
@@ -217,7 +210,7 @@ async fn each_mailbox_uses_its_own_domains_verified_tracking_host(db: PgPool) {
 #[sqlx::test]
 #[ignore = "needs Postgres"]
 async fn campaign_settings_decide_the_links_and_the_pixel(db: PgPool) {
-    let state = crate::autopilot::tests::state(db.clone());
+    let state = crate::state::tests::state(db.clone());
     let s = seed(&db).await;
     verify(&db, s.org, "getacme.example").await;
     let first = email(&db, &s, "initial", "sending", 0).await;
@@ -277,7 +270,6 @@ const SAFARI: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) App
 #[sqlx::test]
 #[ignore = "needs Postgres"]
 async fn each_email_keeps_its_first_open_and_click_and_counts_only_people(db: PgPool) {
-    let state = crate::autopilot::tests::state(db.clone());
     let s = seed(&db).await;
     let sent = email(&db, &s, "initial", "sent", 120).await;
     let sent_at = sent.sent_at.unwrap();
@@ -292,27 +284,26 @@ async fn each_email_keeps_its_first_open_and_click_and_counts_only_people(db: Pg
     }
     let at = |minutes: i64| sent_at + Duration::minutes(minutes);
     let pool = &db;
-    let record = |h: Hit, network: Kind| async move { super::record(pool, &h, network).await.unwrap().unwrap() };
+    let record = |h: Hit| async move { super::record(pool, &h).await.unwrap().unwrap() };
 
-    // The scanner opens at once, the person twice later, and once from a cloud.
-    record(hit(sent.id, "open", None, SAFARI, sent_at + Duration::seconds(5)), Kind::Unknown).await;
-    let first = record(hit(sent.id, "open", None, SAFARI, at(30)), Kind::Isp).await;
-    record(hit(sent.id, "open", None, "Mozilla/5.0 (compatible; Proofpoint)", at(31)), Kind::Unknown).await;
-    record(hit(sent.id, "open", None, SAFARI, at(32)), Kind::Hosting).await;
-    record(hit(sent.id, "open", None, SAFARI, at(50)), Kind::Isp).await;
+    // The scanner opens at once, the person twice later.
+    record(hit(sent.id, "open", None, SAFARI, sent_at + Duration::seconds(5))).await;
+    record(hit(sent.id, "open", None, SAFARI, at(30))).await;
+    record(hit(sent.id, "open", None, "Mozilla/5.0 (compatible; Proofpoint)", at(31))).await;
+    record(hit(sent.id, "open", None, SAFARI, at(50))).await;
     // Pricing twice, then every link within a second, which is a link checker.
-    record(hit(sent.id, "click", Some("pricing-token"), SAFARI, at(31)), Kind::Isp).await;
-    record(hit(sent.id, "click", Some("pricing-token"), SAFARI, at(40)), Kind::Isp).await;
-    record(hit(sent.id, "click", Some("pricing-token"), SAFARI, at(90)), Kind::Isp).await;
-    record(hit(sent.id, "click", Some("cases-token"), SAFARI, at(90) + Duration::milliseconds(800)), Kind::Isp).await;
+    record(hit(sent.id, "click", Some("pricing-token"), SAFARI, at(31))).await;
+    record(hit(sent.id, "click", Some("pricing-token"), SAFARI, at(40))).await;
+    record(hit(sent.id, "click", Some("pricing-token"), SAFARI, at(90))).await;
+    record(hit(sent.id, "click", Some("cases-token"), SAFARI, at(90) + Duration::milliseconds(800))).await;
     let mut head = hit(sent.id, "click", Some("cases-token"), SAFARI, at(95));
     head.head = true;
-    record(head, Kind::Isp).await;
+    record(head).await;
 
     let reasons: Vec<(String, Option<String>)> =
         sqlx::query_as("select kind, filter_reason from tracking_hits order by created_at, kind").fetch_all(&db).await.unwrap();
     let filtered: Vec<&str> = reasons.iter().filter_map(|(_, r)| r.as_deref()).collect();
-    assert_eq!(filtered, ["too_soon", "scanner_agent", "cloud", "link_burst", "link_burst", "head_request"]);
+    assert_eq!(filtered, ["too_soon", "scanner_agent", "link_burst", "link_burst", "head_request"]);
 
     let lead: Lead = sqlx::query_as("select * from leads where id = $1").bind(s.lead).fetch_one(&db).await.unwrap();
     let detail = serde_json::to_value(crate::routes::leads::detail(&db, lead).await.unwrap()).unwrap();
@@ -324,22 +315,18 @@ async fn each_email_keeps_its_first_open_and_click_and_counts_only_people(db: Pg
         .collect();
     let first_at = |m: i64| serde_json::to_value(at(m)).unwrap().as_str().unwrap().to_string();
     assert_eq!(events, [("open", None, 2, first_at(30).as_str()), ("click", Some("acme.example/pricing"), 2, first_at(31).as_str())]);
-    assert_eq!(detail["score_reasons"][0]["text"], "Clicked your pricing link twice", "{}", detail["score_reasons"]);
 
-    // Only the first counted open announces itself, and a hit that was filtered says nothing.
-    super::announce(&state, first).await.unwrap();
-
-    // A link checker's two clicks, where the first one's network lookup takes longer than the second's whole run. The
+    // A link checker's two clicks, where the first one's processing takes longer than the second's whole run. The
     // second still sees the first, pending, and neither counts.
     let checker = |token: &str| hit(sent.id, "click", Some(token), SAFARI, at(200));
     let (slow, fast) = (checker("pricing-token"), checker("cases-token"));
     let slow_id = super::begin(&db, &slow).await.unwrap().unwrap();
     let fast_id = super::begin(&db, &fast).await.unwrap().unwrap();
-    super::finish(&db, fast_id, &fast, Kind::Isp).await.unwrap();
+    super::finish(&db, fast_id, &fast).await.unwrap();
     super::burst(&db, fast_id).await.unwrap();
     let reason = || sqlx::query_scalar::<_, Option<String>>("select filter_reason from tracking_hits where id = $1").bind(fast_id).fetch_one(&db);
-    assert_eq!(reason().await.unwrap().as_deref(), Some("link_burst"), "filed before it would be announced");
-    super::finish(&db, slow_id, &slow, Kind::Isp).await.unwrap();
+    assert_eq!(reason().await.unwrap().as_deref(), Some("link_burst"), "filed before it is counted");
+    super::finish(&db, slow_id, &slow).await.unwrap();
     super::burst(&db, slow_id).await.unwrap();
     let reasons: Vec<Option<String>> =
         sqlx::query_scalar("select filter_reason from tracking_hits where id = any($1)").bind([slow_id, fast_id]).fetch_all(&db).await.unwrap();

@@ -5,7 +5,7 @@ export default function manifest(): MetadataRoute.Manifest {
   return {
     name: "Splee",
     short_name: "Splee",
-    description: "Your AI sales agent: leads, replies and meetings.",
+    description: "Your AI outreach agent: leads and replies.",
     start_url: "/app",
     scope: "/",
     display: "standalone",

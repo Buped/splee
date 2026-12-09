@@ -12,7 +12,6 @@ import { cn, money, plural, timeAgo } from "@/lib/utils";
 import { fetcher } from "@/hooks/use-me";
 import { ListSkeleton, LoadError, Pager, PER_PAGE, Td, Th, toastError, Tr, useDebounced } from "./states";
 import { SearchField } from "./search-field";
-import { ScoreBar } from "./score";
 
 type Draft = { id?: string; question: string; label: string; answer_type: ResearchQuestion["answer_type"]; use_in_emails: boolean };
 
@@ -170,7 +169,6 @@ export function ResearchView({ projectId }: { projectId: string }) {
                 <tr>
                   {/* Sticky so the company stays in view while the questions scroll sideways. */}
                   <Th className="sticky left-0 z-10 min-w-44 bg-card">Company</Th>
-                  <Th className="w-[1%]">Score</Th>
                   {questions.map((question) => (
                     <Th key={question.id} className="min-w-40 normal-case">
                       <button
@@ -197,12 +195,6 @@ export function ResearchView({ projectId }: { projectId: string }) {
                           <span className="block truncate text-xs text-muted-foreground">{row.segment_name ?? row.domain}</span>
                         </span>
                       </a>
-                    </Td>
-                    <Td>
-                      <span className="flex items-center gap-2" title={`Score ${row.score} of 100`}>
-                        <span className="min-w-6 text-right font-medium tabular-nums">{row.score}</span>
-                        <ScoreBar fit={row.score_fit} intent={row.score_intent} className="max-sm:hidden" />
-                      </span>
                     </Td>
                     {questions.map((question) => (
                       <Td key={question.id} className="py-1.5">
@@ -274,7 +266,7 @@ function ConfirmBody({ confirm, onRedo }: { confirm: { redo: boolean; estimate: 
         <p className="text-pretty">Every company already has an answer to every question. Tick below to ask again.</p>
       ) : (
         <p className="text-pretty">
-          The agent answers {plural(e.answers, "question")} at {plural(e.companies, "company", "companies")}, best score first, with one Claude call per
+          The agent answers {plural(e.answers, "question")} at {plural(e.companies, "company", "companies")}, with one Claude call per
           company.
           {e.cost_per_company_micros !== null && ` About ${money(e.cost_per_company_micros * e.companies)}, going by your last research.`}
           {e.more > 0 && ` ${plural(e.more, "more company", "more companies")} can go in the next batch.`}

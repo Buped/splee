@@ -525,39 +525,6 @@ impl Finder {
         }
     }
 
-    /// The mobile, as the finder wrote it, of the person behind a LinkedIn profile, matched on the profile alone, or on it and
-    /// an address they're known by. Only the finders that mark mobiles (finds_phones) are asked, and the rest have none.
-    pub(crate) async fn find_phone(self, key: &str, linkedin: &str, email: &str) -> anyhow::Result<Option<String>> {
-        match self {
-            Finder::Prospeo => {
-                let mut data = json!({ "linkedin_url": linkedin });
-                if !email.is_empty() {
-                    data["email"] = json!(email);
-                }
-                // Only a match with a mobile costs a credit, since the address isn't wanted here.
-                let body = json!({ "data": data, "enrich_mobile": true, "only_verified_mobile": true });
-                Ok(prospeo_mobile(&prospeo_call(client()?.post("https://api.prospeo.io/enrich-person").json(&body), key).await?))
-            }
-            Finder::Lusha => {
-                let mut contact = json!({ "linkedinUrl": linkedin });
-                if !email.is_empty() {
-                    contact["email"] = json!(email);
-                }
-                let req = client()?.post(format!("{LUSHA}/contacts/search-and-enrich")).json(&json!({ "contacts": [contact], "reveal": ["phones"] }));
-                Ok(mobile(&lusha_call(req, key).await?["results"][0]["phones"], "number"))
-            }
-            Finder::PeopleDataLabs => {
-                let mut query = vec![("profile", linkedin), ("min_likelihood", "6")];
-                if !email.is_empty() {
-                    query.push(("email", email));
-                }
-                let body = pdl_call(client()?.get(Url::parse_with_params(&format!("{PDL}/person/enrich"), query)?), key).await?;
-                Ok(body["data"]["mobile_phone"].as_str().map(str::to_string))
-            }
-            Finder::RocketReach => Ok(rocketreach_mobile(&rocketreach_lookup(vec![("linkedin_url", linkedin)], key).await?)),
-            _ => Ok(None),
-        }
-    }
 }
 
 /// A finder that can't take calls for a while: out of credits, or past its rate limit. The waterfall skips it for `wait`

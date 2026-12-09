@@ -399,19 +399,6 @@ pub fn reply_language(text: &str, own: &'static Language) -> &'static Language {
     }
 }
 
-/// The language of a page's <html lang>, as a code from LANGUAGES, or "" when it has none Splee writes. "de-CH" is German, and
-/// Norwegian's "no" and "nn" count as Bokmål.
-pub fn html_lang(html: &str) -> &'static str {
-    let lower = html.to_ascii_lowercase();
-    let Some(start) = lower.find("<html") else { return "" };
-    let tag = &lower[start..];
-    let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
-    // " lang=" so xml:lang and data-lang don't count.
-    let Some(at) = tag.find(" lang=").or_else(|| tag.find("\nlang=")) else { return "" };
-    let value: String = tag[at + 6..].trim_start_matches(['"', '\'']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    parse(&value).map_or("", |l| l.code)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,8 +495,6 @@ mod tests {
         let frontend = include_str!("../../frontend/src/lib/languages.ts");
         for l in &LANGUAGES {
             assert!(frontend.contains(&format!("{{ code: \"{}\", name: \"{}\" }}", l.code, l.name)), "{} isn't in LANGUAGES", l.code);
-            let key = if l.code.contains('-') { format!("\n  \"{}\": {{\n    title: ", l.code) } else { format!("\n  {}: {{\n    title: ", l.code) };
-            assert!(frontend.contains(&key), "{} has no unsubscribe page text", l.code);
         }
     }
 
@@ -539,18 +524,6 @@ mod tests {
         assert_eq!(lead_setting(" "), Ok(""));
         assert_eq!(lead_setting("French"), Ok("fr"));
         assert!(lead_setting("xx").unwrap_err().contains("de, fr"));
-    }
-
-    #[test]
-    fn reads_the_homepages_language() {
-        assert_eq!(html_lang("<!doctype html><html lang=\"de-CH\" class=\"x\"><head>"), "de");
-        assert_eq!(html_lang("<HTML LANG='fr'>"), "fr");
-        assert_eq!(html_lang("<html class=\"a\"\nlang=no>"), "nb");
-        assert_eq!(html_lang("<html xml:lang=\"de\">"), "");
-        assert_eq!(html_lang("<html data-lang=\"de\" lang=\"en-US\">"), "en");
-        assert_eq!(html_lang("<html lang=\"sw\">"), "");
-        assert_eq!((html_lang("<html lang=\"zh-TW\">"), html_lang("<html lang=\"zh-CN\">"), html_lang("<html lang=\"th\">")), ("zh-Hant", "zh", "th"));
-        assert_eq!(html_lang("<body>no html tag</body>"), "");
     }
 
     #[test]

@@ -7,15 +7,13 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use reqwest::Url;
-use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::crypto::random_token;
-use crate::models::{EmailMessage, Lead, Mailbox, Ts};
+use crate::models::{EmailMessage, Mailbox, Ts};
 use crate::state::AppState;
-use crate::visitors::Kind;
 
 /// A 1x1 transparent GIF.
 pub const PIXEL: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
@@ -46,7 +44,7 @@ const SCANNER_AGENTS: [&str; 34] = [
 ];
 
 /// The published outbound ranges of the big mail security gateways: Microsoft Exchange Online Protection, Proofpoint,
-/// Mimecast and Barracuda. Their link checks come from here. Scanners in ordinary clouds are caught by the network lookup.
+/// Mimecast and Barracuda. Their link checks come from here.
 const SECURITY_RANGES: [&str; 19] = [
     "40.92.0.0/15",
     "40.107.0.0/16",
@@ -84,7 +82,6 @@ pub struct Seen<'a> {
     pub head: bool,
     pub user_agent: &'a str,
     pub ip: Option<IpAddr>,
-    pub network: Kind,
     pub at: Ts,
 }
 
@@ -99,8 +96,6 @@ pub fn filter_reason(seen: &Seen, sent_at: Option<Ts>) -> Option<&'static str> {
         Some("scanner_agent")
     } else if seen.ip.is_some_and(|ip| SECURITY_RANGES.iter().any(|r| in_range(ip, r))) {
         Some("security_gateway")
-    } else if seen.network == Kind::Hosting {
-        Some("cloud")
     } else {
         None
     }
@@ -215,9 +210,7 @@ pub fn html_document(fragment: &str, pixel: Option<&str>) -> String {
 /// Links that keep their own address: the unsubscribe page, which must work without Splee in the way.
 fn left_alone(url: &str, cfg: &Config) -> bool {
     let unsub = cfg.unsubscribe_url.trim_end_matches('/');
-    // A lead page counts its own views (lead_pages.rs), so a click through tracking would count the same visit twice.
-    let pages = crate::lead_pages::url(&cfg.public_url, "");
-    [format!("{unsub}/unsubscribe/"), format!("{unsub}/api/unsubscribe/"), pages].iter().any(|prefix| url.starts_with(prefix.as_str()))
+    [format!("{unsub}/unsubscribe/"), format!("{unsub}/api/unsubscribe/")].iter().any(|prefix| url.starts_with(prefix.as_str()))
 }
 
 /// Whether the email gets (click, open) tracking: its campaign's settings for first emails and follow-ups, and the
@@ -290,11 +283,11 @@ pub struct Hit {
 
 /// Stores the hit with why it doesn't count, if it doesn't, and files it and the clicks next to it under link_burst when
 /// two different links were clicked within BURST. Returns its id. The tracking routes do the same in three steps, with
-/// the network lookup and a wait in between.
+/// a wait in between.
 #[cfg(test)]
-pub async fn record(db: &PgPool, hit: &Hit, network: Kind) -> anyhow::Result<Option<Uuid>> {
+pub async fn record(db: &PgPool, hit: &Hit) -> anyhow::Result<Option<Uuid>> {
     let Some(id) = begin(db, hit).await? else { return Ok(None) };
-    finish(db, id, hit, network).await?;
+    finish(db, id, hit).await?;
     burst(db, id).await?;
     Ok(Some(id))
 }
@@ -317,10 +310,10 @@ pub async fn begin(db: &PgPool, hit: &Hit) -> anyhow::Result<Option<Uuid>> {
     Ok(id)
 }
 
-/// Gives the pending hit its own reason not to count, or none, once the network it came from is known.
-pub async fn finish(db: &PgPool, id: Uuid, hit: &Hit, network: Kind) -> anyhow::Result<()> {
+/// Gives the pending hit its own reason not to count, or none, once its sender is known.
+pub async fn finish(db: &PgPool, id: Uuid, hit: &Hit) -> anyhow::Result<()> {
     let sent_at: Option<Ts> = sqlx::query_scalar("select sent_at from email_messages where id = $1").bind(hit.email_id).fetch_one(db).await?;
-    let seen = Seen { head: hit.head, user_agent: &hit.user_agent, ip: hit.ip, network, at: hit.at };
+    let seen = Seen { head: hit.head, user_agent: &hit.user_agent, ip: hit.ip, at: hit.at };
     sqlx::query("update tracking_hits set filter_reason = $2 where id = $1 and filter_reason = 'pending'")
         .bind(id)
         .bind(filter_reason(&seen, sent_at))
@@ -347,45 +340,6 @@ pub async fn burst(db: &PgPool, id: Uuid) -> anyhow::Result<()> {
     .execute(db)
     .await?;
     Ok(())
-}
-
-/// Sends email.opened for an email's first counted open and email.clicked for the first counted click on each of its
-/// links. Run it after `burst`, so a click that turned out to be part of one says nothing.
-pub async fn announce(state: &AppState, hit_id: Uuid) -> anyhow::Result<()> {
-    #[derive(sqlx::FromRow)]
-    struct Counted {
-        kind: String,
-        project_id: Uuid,
-        email_id: Uuid,
-        url: Option<String>,
-        subject: String,
-        step: i32,
-        at: Ts,
-    }
-    let row: Option<Counted> = sqlx::query_as(
-        "select h.kind, h.project_id, h.email_id, k.url, e.subject, e.step, h.created_at as at
-         from tracking_hits h join email_messages e on e.id = h.email_id left join tracked_links k on k.token = h.link_token
-         where h.id = $1 and h.filter_reason is null
-           and not exists (select 1 from tracking_hits o where o.email_id = h.email_id and o.kind = h.kind and o.filter_reason is null
-                           and o.link_token is not distinct from h.link_token and (o.created_at, o.id) < (h.created_at, h.id))",
-    )
-    .bind(hit_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some(Counted { kind, project_id, email_id, url, subject, step, at }) = row else { return Ok(()) };
-    let lead = sqlx::query_as::<_, Lead>("select l.* from leads l join tracking_hits h on h.lead_id = l.id where h.id = $1").bind(hit_id).fetch_one(&state.db).await?;
-    let event = if kind == "open" { "email.opened" } else { "email.clicked" };
-    let detail = json!({ "id": email_id, "subject": subject, "step": step, "url": url, "at": at });
-    crate::hooks::send_lead_event(state, project_id, event, &lead, Some(("email", detail))).await;
-    Ok(())
-}
-
-/// "pricing" for https://acme.com/pricing, and the host for a home page: how the score and the timeline name a link.
-pub fn link_name(url: &str) -> String {
-    let Ok(parsed) = Url::parse(url) else { return url.to_string() };
-    let last = parsed.path_segments().and_then(|mut s| s.rfind(|p| !p.is_empty())).map(|p| p.replace(['-', '_'], " "));
-    let host = parsed.host_str().unwrap_or_default().trim_start_matches("www.").to_string();
-    last.filter(|p| !p.contains('.')).unwrap_or(host).to_lowercase()
 }
 
 /// The host and path of a link without its query, like acme.com/pricing.

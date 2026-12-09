@@ -7,16 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::util_airtable as airtable;
-use super::util_baserow as baserow;
-use super::util_grist as grist;
-use super::util_teable as teable;
-use super::util_nocodb as nocodb;
 use super::util_input;
 use super::util_sheet as sheet;
 use super::util_table::{Csv, parse_csv, parse_spreadsheet};
 use super::util_lead_import::{self, NewLead};
-use super::util_notion as notion;
 use crate::auth::Auth;
 use crate::error::{AppError, AppResult};
 use crate::models::Import;
@@ -62,24 +56,6 @@ struct Upload {
     file: Option<Vec<u8>>,
     /// A Google Sheet to read instead of a file.
     sheet_url: Option<String>,
-    /// An Airtable table to read instead, with a token that's used for this request only.
-    airtable_url: Option<String>,
-    airtable_token: Option<String>,
-    /// A Notion database to read instead, with an integration's secret that's used for this request only.
-    notion_url: Option<String>,
-    notion_token: Option<String>,
-    /// A Baserow table to read instead, with a database token that's used for this request only.
-    baserow_url: Option<String>,
-    baserow_token: Option<String>,
-    /// A NocoDB table to read instead, with an API token that's used for this request only.
-    nocodb_url: Option<String>,
-    nocodb_token: Option<String>,
-    /// A Grist table to read instead, with an API key that's used for this request only.
-    grist_url: Option<String>,
-    grist_token: Option<String>,
-    /// A Teable table to read instead, with a personal access token that's used for this request only.
-    teable_url: Option<String>,
-    teable_token: Option<String>,
     segment_id: Option<Uuid>,
     mapping: Option<HashMap<String, String>>,
 }
@@ -96,26 +72,6 @@ async fn read_upload(mut multipart: Multipart) -> AppResult<Upload> {
             Some("sheet_url") => {
                 let text = field.text().await.map_err(|e| AppError::BadRequest(e.body_text()))?;
                 upload.sheet_url = Some(text.trim().to_string()).filter(|t| !t.is_empty());
-            }
-            Some(
-                name @ ("airtable_url" | "airtable_token" | "notion_url" | "notion_token" | "baserow_url" | "baserow_token"
-                | "nocodb_url" | "nocodb_token" | "grist_url" | "grist_token" | "teable_url" | "teable_token"),
-            ) => {
-                let slot = match name {
-                    "airtable_url" => &mut upload.airtable_url,
-                    "airtable_token" => &mut upload.airtable_token,
-                    "notion_url" => &mut upload.notion_url,
-                    "notion_token" => &mut upload.notion_token,
-                    "baserow_url" => &mut upload.baserow_url,
-                    "baserow_token" => &mut upload.baserow_token,
-                    "nocodb_url" => &mut upload.nocodb_url,
-                    "nocodb_token" => &mut upload.nocodb_token,
-                    "grist_url" => &mut upload.grist_url,
-                    "grist_token" => &mut upload.grist_token,
-                    "teable_url" => &mut upload.teable_url,
-                    _ => &mut upload.teable_token,
-                };
-                *slot = Some(field.text().await.map_err(|e| AppError::BadRequest(e.body_text()))?);
             }
             Some("segment_id") => {
                 let text = field.text().await.map_err(|e| AppError::BadRequest(e.body_text()))?;
@@ -134,33 +90,8 @@ async fn read_upload(mut multipart: Multipart) -> AppResult<Upload> {
 }
 
 impl Upload {
-    /// The uploaded file, the Google Sheet's tab read as CSV, the Airtable, Baserow, NocoDB, Grist or Teable table or the Notion
-    /// database, and its name.
+    /// The uploaded file or the Google Sheet's tab read as CSV, and its name.
     async fn csv(&mut self) -> AppResult<(String, Csv)> {
-        if let Some(link) = &self.teable_url {
-            let table = teable::fetch(link, self.teable_token.as_deref().unwrap_or_default()).await?;
-            return Ok((table.name, Csv { headers: table.headers, rows: table.rows }));
-        }
-        if let Some(link) = &self.grist_url {
-            let table = grist::fetch(link, self.grist_token.as_deref().unwrap_or_default()).await?;
-            return Ok((table.name, Csv { headers: table.headers, rows: table.rows }));
-        }
-        if let Some(link) = &self.nocodb_url {
-            let table = nocodb::fetch(link, self.nocodb_token.as_deref().unwrap_or_default()).await?;
-            return Ok((table.name, Csv { headers: table.headers, rows: table.rows }));
-        }
-        if let Some(link) = &self.baserow_url {
-            let table = baserow::fetch(link, self.baserow_token.as_deref().unwrap_or_default()).await?;
-            return Ok((table.name, Csv { headers: table.headers, rows: table.rows }));
-        }
-        if let Some(link) = &self.notion_url {
-            let table = notion::fetch(link, self.notion_token.as_deref().unwrap_or_default()).await?;
-            return Ok((table.name, Csv { headers: table.headers, rows: table.rows }));
-        }
-        if let Some(link) = &self.airtable_url {
-            let table = airtable::fetch(link, self.airtable_token.as_deref().unwrap_or_default()).await?;
-            return Ok((table.name, Csv { headers: table.headers, rows: table.rows }));
-        }
         if let Some(link) = &self.sheet_url {
             let (name, bytes) = sheet::fetch(link).await?;
             return Ok((name, parse_csv(&bytes)?));
@@ -371,12 +302,12 @@ mod tests {
         }
         let [(org, project), (other_org, other_project)] = ids[..] else { unreachable!() };
         let segment: Uuid = sqlx::query_scalar("insert into segments (project_id, name) values ($1, 'Founders') returning id").bind(project).fetch_one(&db).await.unwrap();
-        let state = AppState { db, cfg: Arc::new(Config::test()), events: tokio::sync::broadcast::channel(16).0, rate_limits: Default::default() };
+        let state = AppState { db, cfg: Arc::new(Config::test()), events: tokio::sync::broadcast::channel(16).0 };
         Seeded { state, org, project, segment, other_org, other_project }
     }
 
     fn owner(org_id: Uuid) -> Auth {
-        Auth { user_id: Uuid::new_v4(), org_id, role: "owner".into(), token_hash: String::new() }
+        Auth { user_id: Uuid::new_v4(), org_id }
     }
 
     /// A form part: its name, the file name when it's a file, and its content.

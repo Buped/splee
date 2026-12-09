@@ -10,7 +10,7 @@ function localInput(d: Date) {
   return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
-/** Tomorrow at 9 in the morning, where a reminder's picker starts without one set. */
+/** Tomorrow at 9 in the morning, where the picker starts without one set. */
 export function tomorrowMorning() {
   const tomorrow = new Date();
   tomorrow.setDate(tomorrow.getDate() + 1);
@@ -18,7 +18,7 @@ export function tomorrowMorning() {
   return tomorrow;
 }
 
-/** Picks an exact time in the next `days`, for a reminder, a reply sent later or a campaign's start. It starts on `initial`. */
+/** Picks an exact time in the next `days`, for a reply sent later or a campaign's start. It starts on `initial`. */
 export function TimePicker({
   title,
   action,

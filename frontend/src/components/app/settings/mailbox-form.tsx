@@ -1,18 +1,14 @@
 "use client";
 
 import { useRef, useState } from "react";
-import Link from "next/link";
 import useSWR from "swr";
-import { fetcher, useMe } from "@/hooks/use-me";
+import { fetcher } from "@/hooks/use-me";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Field, Input, NumberInput, Select, Switch, Textarea } from "@/components/ui/form";
 import { Tabs } from "@/components/ui/misc";
-import { isUrl } from "@/components/app/settings/is-url";
-import type { BookingPage, Mailbox, MailboxInput, Member } from "@/lib/types";
-import { SIGN_IN_LABEL } from "@/lib/mailbox";
+import type { Mailbox, MailboxInput } from "@/lib/types";
 import { MicroLabel } from "@/components/app/work/states";
-import { toastError } from "@/components/app/settings/use-action";
 
 type Preset = "google" | "microsoft" | "zoho" | "custom";
 
@@ -37,7 +33,6 @@ const EMPTY: MailboxInput = {
   email: "",
   from_name: "",
   signature: "",
-  booking_link: "",
   ...PRESETS.google,
   smtp_username: "",
   smtp_password: "",
@@ -55,16 +50,13 @@ const EMPTY: MailboxInput = {
 };
 
 function toInput(m: Mailbox): MailboxInput {
-  const { email, from_name, signature, booking_link, smtp_host, smtp_port, smtp_security, smtp_username, imap_host, imap_port, imap_username } = m;
-  const { daily_limit, cost_per_email_micros, ramp_up, min_gap_minutes, dkim_selector, warmup, warmup_daily_cap, total_daily_limit, hold_until_warm, owner_id } =
-    m;
+  const { email, from_name, signature, smtp_host, smtp_port, smtp_security, smtp_username, imap_host, imap_port, imap_username } = m;
+  const { daily_limit, cost_per_email_micros, ramp_up, min_gap_minutes, dkim_selector, warmup, warmup_daily_cap, total_daily_limit, hold_until_warm } = m;
   const { reply_to_mailbox_id } = m;
   return {
     email,
     from_name,
-    owner_id,
     signature,
-    booking_link,
     smtp_host,
     smtp_port,
     smtp_security,
@@ -134,15 +126,11 @@ export function MailboxForm({
     setFound(provider);
   };
 
-  // The address and servers of a mailbox connected by signing in come from its provider, and the backend ignores them.
-  const signedIn = mailbox && mailbox.provider !== "password" ? SIGN_IN_LABEL[mailbox.provider] : null;
   const imapUser = separateImap ? m.imap_username : m.smtp_username;
   const imapPassword = separateImap ? m.imap_password : m.smtp_password;
-  const servers =
-    signedIn || (m.smtp_host && m.smtp_port > 0 && m.smtp_username && (mailbox || m.smtp_password) && m.imap_host && m.imap_port > 0);
+  const servers = m.smtp_host && m.smtp_port > 0 && m.smtp_username && (mailbox || m.smtp_password) && m.imap_host && m.imap_port > 0;
   const valid =
     /^\S+@\S+\.\S+$/.test(m.email) &&
-    (!m.booking_link || isUrl(m.booking_link)) &&
     servers &&
     m.daily_limit > 0 &&
     m.warmup_daily_cap >= 1 &&
@@ -160,12 +148,6 @@ export function MailboxForm({
         if (valid) onSubmit({ ...m, imap_username: imapUser, imap_password: imapPassword });
       }}
     >
-      {signedIn ? (
-        <p className="text-sm text-pretty text-muted-foreground">
-          Connected by signing in to {signedIn}. Splee sends and reads replies with that sign-in, so there are no server settings or passwords
-          to change.
-        </p>
-      ) : (
         <div>
           {/* The four tabs don't fit one row on phones, and scrolling hid Zoho and Custom past the edge.
               So phones get a 2x2 grid with shorter labels, and the note below still names the full product. */}
@@ -191,7 +173,6 @@ export function MailboxForm({
               : PRESET_NOTES[preset]}
           </p>
         </div>
-      )}
 
       <div className="grid gap-4 sm:grid-cols-2">
         <Field label="Email address">
@@ -206,8 +187,7 @@ export function MailboxForm({
             }}
             onBlur={(e) => lookUp(e.target.value.trim())}
             placeholder="alex@try-acme.com"
-            disabled={!!signedIn}
-            autoFocus={!signedIn}
+            autoFocus
           />
         </Field>
         <Field label="From name">
@@ -218,13 +198,10 @@ export function MailboxForm({
       <Field label="Signature" hint="Signs the emails Splee writes when this mailbox sends them. Leave empty to use the project's.">
         <Textarea value={m.signature} onChange={(e) => set({ signature: e.target.value })} placeholder={"Alex Morgan\nFounder, Acme"} rows={2} />
       </Field>
-      <BookingLinkField mailbox={mailbox} value={m.booking_link} onChange={(booking_link) => set({ booking_link })} />
-      <OwnerField value={m.owner_id} onChange={(owner_id) => set({ owner_id })} />
       {mailbox && (
         <ReplyToField mailbox={mailbox} value={m.reply_to_mailbox_id ?? null} onChange={(reply_to_mailbox_id) => set({ reply_to_mailbox_id })} />
       )}
 
-      {!signedIn && (
         <>
           <fieldset className="grid gap-4">
             <MicroLabel>Sending (SMTP)</MicroLabel>
@@ -303,7 +280,6 @@ export function MailboxForm({
             )}
           </fieldset>
         </>
-      )}
 
       <div className="grid gap-4 sm:grid-cols-2">
         <Field label="Daily limit" hint="Emails per day from this mailbox. Start around 30 for a new domain and raise it slowly.">
@@ -409,100 +385,6 @@ export function MailboxForm({
         </Button>
       </div>
     </form>
-  );
-}
-
-/** The mailbox's own scheduling link, or its Splee booking page, made with the defaults the first time it's picked. */
-function BookingLinkField({ mailbox, value, onChange }: { mailbox?: Mailbox; value: string; onChange: (link: string) => void }) {
-  const { data: pages, mutate } = useSWR<BookingPage[]>(mailbox ? "/booking-pages" : null, fetcher);
-  const page = pages?.find((p) => p.mailbox_id === mailbox?.id);
-  const [mode, setMode] = useState<"own" | "page" | null>(null);
-  const [own, setOwn] = useState(value);
-  const [loading, setLoading] = useState(false);
-  const shown = mode ?? (page && value === page.url ? "page" : "own");
-
-  const pick = async (next: "own" | "page") => {
-    setMode(next);
-    if (next === "own") return onChange(own === page?.url ? "" : own);
-    if (!mailbox) return;
-    if (page) return onChange(page.url);
-    setLoading(true);
-    try {
-      const created = await api<BookingPage>("/booking-pages", { body: { mailbox_id: mailbox.id } });
-      await mutate((all) => [...(all ?? []), created], { revalidate: false });
-      onChange(created.url);
-    } catch (e) {
-      toastError(e);
-      setMode("own");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <Field
-      label="Booking link"
-      group
-      hint={shown === "own" ? "Replaces the project's booking link in those emails, so calls land on this person's calendar." : undefined}
-      error={shown === "own" && value && !isUrl(value) ? "Enter a full URL, e.g. https://cal.com/alex/intro" : null}
-    >
-      <Tabs
-        className="self-start"
-        value={shown}
-        onChange={pick}
-        options={[
-          { value: "own", label: "Your own link" },
-          { value: "page", label: "Splee booking page" },
-        ]}
-      />
-      {shown === "own" ? (
-        <Input
-          type="url"
-          aria-label="Booking link"
-          value={value}
-          onChange={(e) => {
-            setOwn(e.target.value.trim());
-            onChange(e.target.value.trim());
-          }}
-          placeholder="https://cal.com/alex/intro"
-        />
-      ) : !mailbox ? (
-        <p className="text-sm text-pretty text-muted-foreground">Connect the mailbox first. Then edit it and pick this to make its booking page.</p>
-      ) : loading || !page ? (
-        <p className="text-sm text-muted-foreground">Making the booking page…</p>
-      ) : (
-        <div className="grid gap-1.5">
-          <code className="rounded-lg border border-border-strong bg-muted px-3 py-2 font-mono text-sm break-all">{page.url}</code>
-          <p className="text-xs text-pretty text-muted-foreground">
-            Leads pick a free time and the call lands in both calendars. Set its hours and calendar on{" "}
-            <Link href="/app/booking-pages" className="underline underline-offset-2">
-              Booking pages
-            </Link>
-            .
-          </p>
-        </div>
-      )}
-    </Field>
-  );
-}
-
-/** Whose mailbox it is, for projects that give each lead to the owner of the mailbox that emailed it. */
-function OwnerField({ value, onChange }: { value: string | null | undefined; onChange: (ownerId: string | null) => void }) {
-  const { me } = useMe();
-  const { data: members } = useSWR<Member[]>("/organization/users", fetcher);
-  // A new mailbox is whoever connects it until someone picks another.
-  const shown = value === undefined ? (me?.user.id ?? "") : (value ?? "");
-  return (
-    <Field label="Owner" hint="Gets the leads this mailbox emails, in projects that assign leads by mailbox.">
-      <Select value={shown} onChange={(e) => onChange(e.target.value || null)}>
-        <option value="">Nobody</option>
-        {members?.map((member) => (
-          <option key={member.user_id} value={member.user_id}>
-            {member.name || member.email}
-          </option>
-        ))}
-      </Select>
-    </Field>
   );
 }
 
