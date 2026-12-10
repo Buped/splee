@@ -14,6 +14,7 @@ import { fetcher } from "@/hooks/use-me";
 const TITLES: Record<RunKind, string> = {
   explore: "Explore your website",
   research_company: "Research a company",
+  // Past runs of the removed finders still list.
   find_companies: "Find companies",
   find_people: "Find decision makers",
   write_emails: "Write emails",

@@ -39,6 +39,9 @@ pub(crate) const FIELDS: &[&str] = &[
     "country_code",
     "phone",
     "language",
+    "hook",
+    "facts",
+    "notes",
 ];
 
 async fn list(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<Vec<Import>>> {
@@ -119,6 +122,9 @@ pub(crate) fn suggest_field(header: &str) -> Option<&'static str> {
         "country" | "country code" => "country_code",
         "phone" | "phone number" | "mobile" | "mobile phone" | "mobile number" | "cell" | "cell phone" | "telephone" | "tel" | "whatsapp" => "phone",
         "language" | "lang" | "locale" => "language",
+        "hook" => "hook",
+        "facts" => "facts",
+        "notes" | "note" => "notes",
         _ => return None,
     })
 }
@@ -186,6 +192,9 @@ async fn import(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>,
                 country_code: get("country_code"),
                 phone: get("phone"),
                 language: get("language"),
+                hook: get("hook"),
+                facts: get("facts"),
+                notes: get("notes"),
                 segment_id: upload.segment_id,
                 ..NewLead::default()
             };
@@ -486,6 +495,34 @@ sam@acme.example,,,Sam Lee,Acme,,,,
         assert!(matches!(list(State(s.state.clone()), owner(s.other_org), Path(s.project)).await, Err(AppError::NotFound)));
         let Json(none) = list(State(s.state.clone()), owner(s.other_org), Path(s.other_project)).await.unwrap();
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn suggests_the_research_columns() {
+        assert_eq!((suggest_field("Hook"), suggest_field("facts"), suggest_field("Note"), suggest_field("Notes")), (Some("hook"), Some("facts"), Some("notes"), Some("notes")));
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres"]
+    async fn an_import_stores_the_research_as_personalization_and_notes(db: PgPool) {
+        let s = seed(db).await;
+        let csv = b"Email,Hook,Facts,Notes\nada@acme.example,Won an award in 2024,Family run | Ships to 12 countries,Met at a fair\nbob@acme.example,,\"[\"\"Has a blog\"\"]\",\nsam@acme.example,,,\n";
+        let mapping = br#"{"email": "Email", "hook": "Hook", "facts": "Facts", "notes": "Notes"}"#.as_slice();
+        let done = upload(&s, s.org, s.project, &[("file", Some("research.csv"), csv.as_slice()), ("mapping", None, mapping)]).await.unwrap();
+        assert_eq!((done.total, done.imported), (3, 3));
+        let rows: Vec<(String, Value, String)> = sqlx::query_as("select email::text, personalization, notes from leads where project_id = $1 order by email")
+            .bind(s.project)
+            .fetch_all(&s.state.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("ada@acme.example".to_string(), json!({"hook": "Won an award in 2024", "facts": ["Family run", "Ships to 12 countries"]}), "Met at a fair".to_string()),
+                ("bob@acme.example".to_string(), json!({"hook": "", "facts": ["Has a blog"]}), String::new()),
+                ("sam@acme.example".to_string(), json!({}), String::new()),
+            ]
+        );
     }
 
     #[sqlx::test]

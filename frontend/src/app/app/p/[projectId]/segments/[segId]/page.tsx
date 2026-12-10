@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { use, useState } from "react";
-import { ArrowLeft, Building2, Mail, Play, Trash2, Users } from "lucide-react";
+import { ArrowLeft, Mail, Play, Trash2, Users } from "lucide-react";
 import useSWR, { useSWRConfig } from "swr";
 import { toast } from "sonner";
 import { PageBody, PageHeader } from "@/components/app/page-header";
@@ -25,8 +25,7 @@ import { LanguageCard } from "@/components/app/work/language-card";
 import { TrackingCard } from "@/components/app/work/tracking-card";
 import { LoadError, MicroLabel, toastError } from "@/components/app/work/states";
 import { FitScore, SegmentIcon, SegmentStatusDot } from "@/components/app/work/status";
-import { Button } from "@/components/ui/button";
-import { NumberInput } from "@/components/ui/form";
+import { Button, LinkButton } from "@/components/ui/button";
 import { Card, Skeleton, Tabs } from "@/components/ui/misc";
 import { api, qs } from "@/lib/api";
 import { bouncing } from "@/lib/mailbox";
@@ -127,7 +126,7 @@ export default function SegmentPage({ params }: PageProps<"/app/p/[projectId]/se
         {segment.sent > 0 && <Results segment={segment} />}
         {segment.archived_at ? (
           <Card className="p-4 text-sm text-pretty text-muted-foreground">
-            Archived and paused. Its leads, emails and results stay here. Unarchive it to find people, write emails or send again.
+            Archived and paused. Its leads, emails and results stay here. Unarchive it to write emails or send again.
           </Card>
         ) : (
           <Pipeline segment={segment} busy={!!run} />
@@ -190,7 +189,6 @@ function Results({ segment: s }: { segment: SegmentWithStats }) {
 
 function Pipeline({ segment, busy }: { segment: SegmentWithStats; busy: boolean }) {
   const { mutate } = useSWRConfig();
-  const [count, setCount] = useState(25);
   const [starting, setStarting] = useState<string | null>(null);
   // A working campaign approves new emails right away, so counting only drafts would show 0.
   const { data: written } = useSWR<Paginated<EmailRow>>(
@@ -213,35 +211,14 @@ function Pipeline({ segment, busy }: { segment: SegmentWithStats; busy: boolean 
   const running = segment.status === "working" || segment.status === "scaling";
   const steps = [
     {
-      title: "Find companies",
-      icon: <Building2 className="size-4" />,
-      stat: `${num(segment.companies)} found`,
-      done: segment.companies > 0,
-      action: (
-        <div className="flex gap-1.5">
-          <NumberInput
-            min={1}
-            max={200}
-            value={count}
-            onValueChange={(n) => setCount(Math.min(200, Math.max(1, Math.round(n))))}
-            className="h-8 w-16 px-2 tabular-nums"
-            aria-label="Number of companies"
-          />
-          <Button size="sm" variant="outline" disabled={busy} loading={starting === "find-companies"} onClick={() => start("find-companies", { count })}>
-            Find
-          </Button>
-        </div>
-      ),
-    },
-    {
-      title: "Find people",
+      title: "Add leads",
       icon: <Users className="size-4" />,
       stat: plural(segment.leads, "lead"),
       done: segment.leads > 0,
       action: (
-        <Button size="sm" variant="outline" disabled={busy || segment.companies === 0} loading={starting === "find-people"} onClick={() => start("find-people", {})}>
-          Find people
-        </Button>
+        <LinkButton href={`/app/p/${segment.project_id}/import`} size="sm" variant="outline">
+          Import leads
+        </LinkButton>
       ),
     },
     {
@@ -265,7 +242,7 @@ function Pipeline({ segment, busy }: { segment: SegmentWithStats; busy: boolean 
   ];
 
   return (
-    <Card className="grid divide-y divide-border md:grid-cols-4 md:divide-x md:divide-y-0">
+    <Card className="grid divide-y divide-border md:grid-cols-3 md:divide-x md:divide-y-0">
       {steps.map((s, i) => (
         <div key={s.title} className="@container flex flex-col gap-3 p-4">
           <div className="flex items-center gap-2">
@@ -278,7 +255,7 @@ function Pipeline({ segment, busy }: { segment: SegmentWithStats; busy: boolean 
               {i + 1}
             </span>
             <span className="text-sm font-medium">{s.title}</span>
-            {/* The icon is decoration, so it gives way before a title would wrap in the four-across row on tablets. */}
+            {/* The icon is decoration, so it gives way before a title would wrap in the three-across row on tablets. */}
             <span className="ml-auto hidden text-muted-foreground @[10rem]:block">{s.icon}</span>
           </div>
           <MicroLabel>{s.stat}</MicroLabel>

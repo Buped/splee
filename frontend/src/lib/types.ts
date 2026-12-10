@@ -1016,7 +1016,7 @@ export interface SuppressionList {
 }
 
 /** A CSV column the list upload could read, with how many of its cells are emails or domains. */
-/** Domains the company database search leaves out. It never stops an email. */
+/** A named list of company domains. It never stops an email. */
 export interface DedupList {
   id: UUID;
   name: string;
@@ -1287,6 +1287,9 @@ export const LEAD_IMPORT_FIELDS: { key: string; label: string }[] = [
   { key: "country_code", label: "Country code" },
   { key: "phone", label: "Phone" },
   { key: "language", label: "Language" },
+  { key: "hook", label: "Hook" },
+  { key: "facts", label: "Facts" },
+  { key: "notes", label: "Notes" },
 ];
 
 export interface DealAmounts {

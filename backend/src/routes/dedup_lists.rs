@@ -1,6 +1,5 @@
-//! Dedup lists: named lists of company domains, like a CRM's accounts, current customers or a competitor's clients, that the
-//! company database leaves out of its search, count, export, saved searches and lookalikes (directory.rs, lookalikes.rs).
-//! They only hide search results. Unlike suppression_lists.rs they never stop an email, an import or adding a company.
+//! Dedup lists: named lists of company domains, like a CRM's accounts, current customers or a competitor's clients.
+//! Unlike suppression_lists.rs they never stop an email, an import or adding a company.
 
 use std::collections::HashSet;
 
@@ -24,17 +23,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/dedup/companies", get(list).post(upload))
         .route("/dedup/companies/{id}", get(show).patch(rescope).delete(remove))
-        .route("/projects/{id}/dedup/hidden", get(hidden_here))
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
-}
-
-/// SQL that's true when one of org `org`'s lists covering project `project` has `domain`. A null project is covered only by
-/// the lists for every project. Each argument is an SQL expression, `domain` a lowercased one of type text.
-pub fn hidden(org: &str, project: &str, domain: &str) -> String {
-    format!(
-        "exists (select 1 from dedup_list_entries de join dedup_lists dl on dl.id = de.list_id
-                 where de.org_id = {org} and de.domain = {domain} and (dl.project_ids is null or {project} = any(dl.project_ids)))"
-    )
 }
 
 const VIEW: &str = "select l.id, l.name::text as name,
@@ -151,7 +140,7 @@ pub async fn set_scope(db: &PgPool, org_id: Uuid, id: Uuid, ids: Option<Vec<Uuid
     one(db, org_id, id).await
 }
 
-/// Deletes a list and its domains, which show up in searches again right away.
+/// Deletes a list and its domains.
 pub async fn delete(db: &PgPool, org_id: Uuid, id: Uuid) -> AppResult<()> {
     let deleted = sqlx::query("delete from dedup_lists where id = $1 and org_id = $2").bind(id).bind(org_id).execute(db).await?.rows_affected();
     if deleted == 0 {
@@ -221,19 +210,6 @@ async fn upload(State(state): State<AppState>, auth: Auth, Json(body): Json<Uplo
     Ok(Json(Added { list: one(&state.db, auth.org_id, id).await?, added, skipped }))
 }
 
-/// How many companies in the database the project's searches leave out.
-pub async fn hidden_in(db: &PgPool, org_id: Uuid, project_id: Uuid) -> sqlx::Result<i64> {
-    sqlx::query_scalar(
-        "select count(distinct de.domain) from dedup_list_entries de join dedup_lists dl on dl.id = de.list_id
-         where de.org_id = $1 and (dl.project_ids is null or $2 = any(dl.project_ids))
-           and exists (select 1 from directory_companies d where d.domain = de.domain)",
-    )
-    .bind(org_id)
-    .bind(project_id)
-    .fetch_one(db)
-    .await
-}
-
 async fn list(State(state): State<AppState>, auth: Auth) -> AppResult<Json<Vec<DedupList>>> {
     Ok(Json(all(&state.db, auth.org_id).await?))
 }
@@ -251,11 +227,6 @@ async fn remove(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>)
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn hidden_here(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<Value>> {
-    auth.project(&state.db, id).await?;
-    Ok(Json(json!({ "hidden": hidden_in(&state.db, auth.org_id, id).await? })))
-}
-
 #[cfg(test)]
 mod tests {
     use axum::extract::{Json, State};
@@ -264,7 +235,6 @@ mod tests {
 
     use super::UploadBody;
     use crate::auth::Auth;
-    use crate::directory::{self, Search};
     use crate::models::Lead;
 
     struct Org {
@@ -272,7 +242,7 @@ mod tests {
         projects: [Uuid; 2],
     }
 
-    /// Acme and Other with two projects each, and three dental clinics in Leeds, the most reliable first.
+    /// Acme and Other with two projects each.
     async fn seed(db: &PgPool) -> (Org, Org) {
         let mut orgs = vec![];
         for name in ["Acme", "Other"] {
@@ -288,58 +258,40 @@ mod tests {
             }
             orgs.push(Org { id, projects });
         }
-        for (domain, confidence) in [("smile.co.uk", 0.9), ("grin.co.uk", 0.8), ("cafe.co.uk", 0.7)] {
-            sqlx::query(
-                "insert into directory_companies (domain, name, website, email, city, country_code, category, categories, confidence, source_id, release)
-                 values ($1, $1, 'https://' || $1, 'hi@' || $1, 'Leeds', 'GB', 'dental_clinic', '{dental_clinic}', $2, 'x', 'r')",
-            )
-            .bind(domain)
-            .bind(confidence)
-            .execute(db)
-            .await
-            .unwrap();
-        }
         let b = orgs.pop().unwrap();
         (orgs.pop().unwrap(), b)
     }
 
-    /// The dental clinics, hiding what `org`'s lists cover for `project` unless `include_hidden`.
-    fn dentists(org: Uuid, project: Option<Uuid>, include_hidden: bool) -> Search {
-        let mut search = Search::new(None, None, None, Some("dental_clinic"), false, false).unwrap();
-        if !include_hidden {
-            (search.hide_org, search.hide_project) = (Some(org), project);
-        }
-        search
-    }
-
-    /// The domains the search finds.
-    async fn found(db: &PgPool, search: Search) -> Vec<String> {
-        directory::search(db, &search, 100, 0).await.unwrap().into_iter().map(|l| l.domain).collect()
+    /// The domains of a list, as its first page shows them.
+    async fn domains_of(db: &PgPool, org: Uuid, list: Uuid) -> Vec<String> {
+        let first_page = super::OffsetQuery { limit: None, offset: None };
+        super::contents(db, org, list, &first_page).await.unwrap().domains
     }
 
     // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
     #[sqlx::test]
     #[ignore = "needs Postgres"]
-    async fn lists_hide_companies_from_searches_in_the_projects_they_cover_until_deleted(db: PgPool) {
+    async fn lists_keep_their_domains_and_scope_per_org_until_deleted(db: PgPool) {
         let (a, b) = seed(&db).await;
         let [first, second] = a.projects;
         let crm = super::add_by_name(&db, a.id, "CRM accounts", Some(Some(vec![first])), ["https://www.Smile.co.uk/about"]).await.unwrap();
         assert_eq!((crm.added, crm.skipped), (1, 0));
-        super::add_by_name(&db, a.id, "Competitor clients", None, ["GRIN.co.uk"]).await.unwrap();
-        // Another org's list covers all its projects. It never applies to Acme.
-        super::add_by_name(&db, b.id, "Theirs", None, ["cafe.co.uk"]).await.unwrap();
+        // The same name adds to the same list, and a domain it has already is skipped.
+        let more = super::add_by_name(&db, a.id, "crm accounts", None, ["SMILE.co.uk", "grin.co.uk"]).await.unwrap();
+        assert_eq!((more.list.id, more.added, more.skipped), (crm.list.id, 1, 1));
+        assert_eq!(domains_of(&db, a.id, crm.list.id).await, ["grin.co.uk", "smile.co.uk"]);
+        // Another org's list is its own.
+        let theirs = super::add_by_name(&db, b.id, "Theirs", None, ["cafe.co.uk"]).await.unwrap();
+        assert_eq!(super::all(&db, a.id).await.unwrap().len(), 1);
+        assert!(matches!(super::contents(&db, a.id, theirs.list.id, &super::OffsetQuery { limit: None, offset: None }).await, Err(crate::error::AppError::NotFound)));
 
-        assert_eq!(found(&db, dentists(a.id, Some(first), false)).await, ["cafe.co.uk"]);
-        assert_eq!(found(&db, dentists(a.id, Some(second), false)).await, ["smile.co.uk", "cafe.co.uk"], "the CRM list covers the first project only");
-        assert_eq!(found(&db, dentists(a.id, None, false)).await, ["smile.co.uk", "cafe.co.uk"], "without a project, only lists for every project");
-        assert_eq!(found(&db, dentists(a.id, Some(first), true)).await, ["smile.co.uk", "grin.co.uk", "cafe.co.uk"]);
-        assert_eq!(found(&db, dentists(b.id, Some(b.projects[0]), false)).await, ["smile.co.uk", "grin.co.uk"]);
-        assert_eq!((super::hidden_in(&db, a.id, first).await.unwrap(), super::hidden_in(&db, a.id, second).await.unwrap()), (2, 1));
+        let rescoped = super::set_scope(&db, a.id, crm.list.id, Some(vec![second])).await.unwrap();
+        assert_eq!(rescoped.project_ids, Some(vec![second]));
+        assert!(matches!(super::set_scope(&db, b.id, crm.list.id, None).await, Err(crate::error::AppError::NotFound)), "another org can't rescope it");
 
-        // A deleted list's companies are found again.
         assert!(matches!(super::delete(&db, b.id, crm.list.id).await, Err(crate::error::AppError::NotFound)), "another org can't delete it");
         super::delete(&db, a.id, crm.list.id).await.unwrap();
-        assert_eq!(found(&db, dentists(a.id, Some(first), false)).await, ["smile.co.uk", "cafe.co.uk"]);
+        assert!(super::all(&db, a.id).await.unwrap().is_empty());
 
         // Sending never looks at the lists.
         let lead: Lead = sqlx::query_as(
@@ -379,7 +331,7 @@ mod tests {
         let Json(pasted) = upload(a.id, "crm accounts", None, &["www.initech.example", "nope", ""]).await.unwrap();
         assert_eq!((pasted.list.name.as_str(), pasted.added, pasted.skipped), ("crm accounts (2)", 1, 1));
         let first_page = super::OffsetQuery { limit: None, offset: None };
-        assert_eq!(super::contents(&db, a.id, made.list.id, &first_page).await.unwrap().domains, ["acme.example", "globex.example"]);
+        assert_eq!(domains_of(&db, a.id, made.list.id).await, ["acme.example", "globex.example"]);
         assert!(matches!(super::contents(&db, b.id, made.list.id, &first_page).await, Err(crate::error::AppError::NotFound)));
         assert!(upload(a.id, "Emails", Some("Email\njo@acme.example\n"), &[]).await.is_err(), "a file with no domains");
         assert!(upload(a.id, "Nothing", None, &[" "]).await.is_err());

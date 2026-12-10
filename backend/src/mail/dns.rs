@@ -35,10 +35,6 @@ async fn mx_records(resolver: &TokioResolver, domain: &str) -> Vec<(u16, String)
     hosts
 }
 
-pub async fn has_mx(resolver: &TokioResolver, domain: &str) -> bool {
-    !mx_hosts(resolver, domain).await.is_empty()
-}
-
 /// True when DNS says mail to this domain can't arrive: the domain doesn't exist, it publishes a null MX (RFC 7505),
 /// or it has no MX and no address to fall back to (RFC 5321). A lookup that fails for any other reason counts as
 /// deliverable, so a DNS hiccup never cancels an email.

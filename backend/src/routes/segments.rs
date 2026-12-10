@@ -18,8 +18,6 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/projects/{id}/segments", get(list).post(create))
         .route("/segments/{id}", get(get_one).patch(update).delete(remove))
-        .route("/segments/{id}/find-companies", post(find_companies))
-        .route("/segments/{id}/find-people", post(find_people))
         .route("/segments/{id}/write-emails", post(write_emails))
         .route("/segments/{id}/start", post(start))
         .route("/segments/{id}/pause", post(pause))
@@ -451,7 +449,7 @@ async fn enqueue_for(db: &PgPool, org_id: Uuid, segment: &Segment, run_kind: &st
 /// nothing written, and the caller would never hear why.
 async fn ensure_unwritten_leads(db: &PgPool, segment: &Segment) -> AppResult<()> {
     if agent::leads_without_initial(db, segment.project_id, Some(segment.id)).await?.is_empty() {
-        return Err(AppError::Conflict("Every lead in this campaign already has an email. Find or add more people first.".into()));
+        return Err(AppError::Conflict("Every lead in this campaign already has an email. Import or add more people first.".into()));
     }
     Ok(())
 }
@@ -460,91 +458,6 @@ async fn ensure_unwritten_leads(db: &PgPool, segment: &Segment) -> AppResult<()>
 async fn owned_ids(db: &PgPool, table: &'static str, ids: &[Uuid], project_id: Uuid) -> AppResult<Vec<Uuid>> {
     let sql = format!("select id from {table} where id = any($1) and project_id = $2");
     Ok(sqlx::query_scalar(&sql).bind(ids).bind(project_id).fetch_all(db).await?)
-}
-
-#[derive(Deserialize, Default)]
-struct FindCompaniesBody {
-    count: Option<i64>,
-}
-
-async fn find_companies(
-    State(state): State<AppState>,
-    auth: Auth,
-    Path(id): Path<Uuid>,
-    body: Option<Json<FindCompaniesBody>>,
-) -> AppResult<Json<Value>> {
-    let segment: Segment = util_scope::load(&state.db, "segments", id, auth.org_id).await?;
-    let count = body.unwrap_or_default().count.unwrap_or(25).clamp(1, 100);
-    let run_id = enqueue_for(&state.db, auth.org_id, &segment, kind::FIND_COMPANIES, json!({ "segment_id": id, "count": count })).await?;
-    Ok(Json(json!({ "run_id": run_id })))
-}
-
-#[derive(Deserialize, Default)]
-pub(super) struct FindPeopleBody {
-    pub company_ids: Option<Vec<Uuid>>,
-    /// Companies by domain in place of company_ids, added to the campaign when the project hasn't got them.
-    pub domains: Option<Vec<String>>,
-    /// Job titles to look for in place of the campaign's roles.
-    pub titles: Option<Vec<String>>,
-    pub per_company: Option<usize>,
-}
-
-/// Each company is a few searches by the agent, so a run takes a list's worth, not a database's.
-const MAX_DOMAINS: usize = 100;
-const MAX_TITLES: usize = 20;
-/// What the run allows. It reads people from a company's pages and LinkedIn's first page, where more are rarely right.
-const MAX_PER_COMPANY: usize = 5;
-
-async fn find_people(
-    State(state): State<AppState>,
-    auth: Auth,
-    Path(id): Path<Uuid>,
-    body: Option<Json<FindPeopleBody>>,
-) -> AppResult<Json<Value>> {
-    let segment: Segment = util_scope::load(&state.db, "segments", id, auth.org_id).await?;
-    let run_id = start_find_people(&state.db, auth.org_id, &segment, body.unwrap_or_default().0).await?;
-    Ok(Json(json!({ "run_id": run_id })))
-}
-
-pub(super) async fn start_find_people(db: &PgPool, org_id: Uuid, segment: &Segment, body: FindPeopleBody) -> AppResult<Uuid> {
-    let bad = |message: String| Err(AppError::BadRequest(message));
-    let mut input = json!({ "segment_id": segment.id });
-    let titles: Vec<&str> = body.titles.iter().flatten().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
-    if titles.len() > MAX_TITLES || titles.iter().any(|t| t.chars().count() > 100) {
-        return bad(format!("Send up to {MAX_TITLES} titles of up to 100 characters"));
-    }
-    if !titles.is_empty() {
-        input["roles"] = json!(titles.join(", "));
-    }
-    if let Some(n) = body.per_company {
-        if !(1..=MAX_PER_COMPANY).contains(&n) {
-            return bad(format!("per_company is 1 to {MAX_PER_COMPANY}"));
-        }
-        input["max_per_company"] = json!(n);
-    }
-    match (body.company_ids, body.domains) {
-        (Some(_), Some(_)) => return bad("Send company_ids or domains, not both".into()),
-        (Some(ids), None) => input["company_ids"] = json!(owned_ids(db, "companies", &ids, segment.project_id).await?),
-        (None, Some(domains)) => {
-            let mut wanted: Vec<String> = Vec::new();
-            for domain in &domains {
-                let Some(domain) = util_input::domain(domain) else { return bad(format!("{domain} isn't a domain")) };
-                if !wanted.contains(&domain) {
-                    wanted.push(domain);
-                }
-            }
-            if wanted.is_empty() || wanted.len() > MAX_DOMAINS {
-                return bad(format!("Send 1 to {MAX_DOMAINS} domains"));
-            }
-            let ids = crate::directory::companies_at(db, org_id, segment.project_id, segment.id, &wanted).await?;
-            if ids.is_empty() {
-                return bad("Every one of these companies is excluded or on your do-not-contact list".into());
-            }
-            input["company_ids"] = json!(ids);
-        }
-        (None, None) => {}
-    }
-    enqueue_for(db, org_id, segment, kind::FIND_PEOPLE, input).await
 }
 
 #[derive(Deserialize, Default)]

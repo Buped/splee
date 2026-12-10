@@ -423,7 +423,7 @@ pub(crate) mod tests {
         }
 
         // The explore run researches the whole project, so it has no segment and only counts in the project's total.
-        for (kind, segment, usd) in [("explore", None, 1.0), ("find_people", Some(cheap), 0.25), ("write_emails", Some(pricey), 0.5)] {
+        for (kind, segment, usd) in [("explore", None, 1.0), ("research_companies", Some(cheap), 0.25), ("write_emails", Some(pricey), 0.5)] {
             let input = segment.map_or(serde_json::json!({}), |s: Uuid| serde_json::json!({ "segment_id": s }));
             sqlx::query("insert into agent_runs (kind, project_id, org_id, input, status, cost_usd) values ($1, $2, $3, $4, 'succeeded', $5)")
                 .bind(kind)

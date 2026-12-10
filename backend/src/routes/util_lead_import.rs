@@ -41,6 +41,15 @@ pub struct NewLead {
     /// A code like "de" or a name like "German". One Splee doesn't write in is left out, not the lead.
     #[serde(default)]
     pub language: String,
+    /// A specific fact about the lead's business to open the email with. The writer reads it as `personalization.hook`.
+    #[serde(default)]
+    pub hook: String,
+    /// Short facts for the writer, separated by " | " in one cell, or a JSON array of strings.
+    #[serde(default)]
+    pub facts: String,
+    /// The owner's own notes. The agent never reads them.
+    #[serde(default)]
+    pub notes: String,
     /// Only LinkedIn people search sets it.
     #[serde(skip)]
     pub linkedin_provider_id: String,
@@ -74,6 +83,8 @@ struct Columns {
     segment_id: Vec<Option<Uuid>>,
     linkedin_provider_id: Vec<String>,
     language: Vec<&'static str>,
+    personalization: Vec<serde_json::Value>,
+    notes: Vec<String>,
 }
 
 /// Validates and inserts leads into a project. Invalid, suppressed and duplicate emails are skipped.
@@ -190,13 +201,15 @@ pub async fn insert<'c>(
         cols.segment_id.push(lead.segment_id);
         cols.linkedin_provider_id.push(lead.linkedin_provider_id.trim().to_string());
         cols.language.push(crate::language::parse(&lead.language).map_or("", |l| l.code));
+        cols.personalization.push(personalization(&lead.hook, &lead.facts));
+        cols.notes.push(lead.notes.trim().to_string());
     }
 
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "insert into leads (project_id, source, email, full_name, first_name, last_name, title, company_name,
-           company_domain, linkedin_url, city, country_code, segment_id, linkedin_provider_id, phone, language)
+           company_domain, linkedin_url, city, country_code, segment_id, linkedin_provider_id, phone, language, personalization, notes)
          select $1, $2, * from unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[],
-           $9::text[], $10::text[], $11::text[], $12::text[], $13::uuid[], $14::text[], $15::text[], $16::text[])
+           $9::text[], $10::text[], $11::text[], $12::text[], $13::uuid[], $14::text[], $15::text[], $16::text[], $17::jsonb[], $18::text[])
          on conflict (project_id, email) do nothing returning id",
     )
     .bind(project_id)
@@ -215,11 +228,32 @@ pub async fn insert<'c>(
     .bind(&cols.linkedin_provider_id)
     .bind(&cols.phone)
     .bind(&cols.language)
+    .bind(&cols.personalization)
+    .bind(&cols.notes)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
     let imported = ids.len() as i64;
     Ok(Outcome { imported, skipped: total - imported, errors })
+}
+
+/// The facts of one cell: a JSON array of strings, or text with the facts separated by " | ". Blank ones are dropped.
+fn parse_facts(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
+    let items: Vec<String> = match serde_json::from_str::<Vec<String>>(raw) {
+        Ok(list) if raw.starts_with('[') => list,
+        _ => raw.split('|').map(str::to_string).collect(),
+    };
+    items.into_iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect()
+}
+
+/// What the email writer reads as `leads.personalization`: `{"hook", "facts"}`, or `{}` when the row brings neither.
+fn personalization(hook: &str, facts: &str) -> serde_json::Value {
+    let (hook, facts) = (hook.trim(), parse_facts(facts));
+    if hook.is_empty() && facts.is_empty() {
+        return serde_json::json!({});
+    }
+    serde_json::json!({ "hook": hook, "facts": facts })
 }
 
 /// A LinkedIn profile's public id, lowercased, which tells two links to the same person apart from others.
@@ -242,12 +276,29 @@ pub fn country_code(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::country_code;
+    use serde_json::json;
+
+    use super::{country_code, parse_facts, personalization};
 
     #[test]
     fn keeps_only_two_letter_country_codes() {
         assert_eq!(country_code(" gb "), "GB");
         assert_eq!(country_code("United Kingdom"), "");
         assert_eq!(country_code("U1"), "");
+    }
+
+    #[test]
+    fn reads_facts_separated_by_pipes_or_as_a_json_array() {
+        assert_eq!(parse_facts(" Opened in 2019 | Ships to 12 countries |  | "), ["Opened in 2019", "Ships to 12 countries"]);
+        assert_eq!(parse_facts(r#"["Opened in 2019", " Has a blog ", ""]"#), ["Opened in 2019", "Has a blog"]);
+        assert_eq!(parse_facts("A single fact"), ["A single fact"]);
+        assert!(parse_facts("  ").is_empty());
+    }
+
+    #[test]
+    fn personalization_is_empty_unless_the_row_has_a_hook_or_facts() {
+        assert_eq!(personalization("  ", ""), json!({}));
+        assert_eq!(personalization(" Won an award ", "a | b"), json!({"hook": "Won an award", "facts": ["a", "b"]}));
+        assert_eq!(personalization("", "only facts"), json!({"hook": "", "facts": ["only facts"]}));
     }
 }

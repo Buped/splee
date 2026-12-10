@@ -752,7 +752,7 @@ pub struct Suppression {
     pub created_at: Ts,
 }
 
-/// A named list of domains the company database search leaves out. See migration 0189 and routes/dedup_lists.rs.
+/// A named list of company domains. See migration 0189 and routes/dedup_lists.rs.
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct DedupList {
     pub id: Uuid,

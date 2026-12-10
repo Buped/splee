@@ -69,10 +69,7 @@ export function CompaniesTable({ projectId, segmentId }: { projectId: string; se
         <ListSkeleton />
       ) : data.items.length === 0 ? (
         <EmptyState icon={<Building2 className="size-5" />} title={query ? "No companies match" : "No companies yet"}>
-          {!query &&
-            (segmentId
-              ? "Use \"Find companies\" above and the agent researches matching companies on the web."
-              : "Companies you add to a campaign show here.")}
+          {!query && "Companies you add to a campaign show here."}
         </EmptyState>
       ) : (
         <>

@@ -1,10 +1,8 @@
 //! Agent runs: every Claude-powered task is a row in agent_runs, picked up by the worker.
 //! Routes call `enqueue` (and `leads_without_initial` to refuse empty write runs). The worker, SDK wrapper and task implementations live in this module.
 
-mod directory;
 mod explore;
 pub mod playbook;
-mod prospect;
 mod replies;
 pub mod research;
 pub mod sdk;
@@ -29,8 +27,6 @@ use crate::state::AppState;
 /// Valid values for agent_runs.kind. Keep in sync with the check constraint in the migration.
 pub mod kind {
     pub const EXPLORE: &str = "explore";
-    pub const FIND_COMPANIES: &str = "find_companies";
-    pub const FIND_PEOPLE: &str = "find_people";
     pub const WRITE_EMAILS: &str = "write_emails";
     pub const CLASSIFY_REPLY: &str = "classify_reply";
     pub const DRAFT_REPLY: &str = "draft_reply";
@@ -284,8 +280,6 @@ async fn wait_for_cancel(db: &PgPool, run_id: Uuid) {
 async fn dispatch(ctx: &Ctx) -> anyhow::Result<Outcome> {
     match ctx.run.kind.as_str() {
         kind::EXPLORE => explore::run(ctx).await,
-        kind::FIND_COMPANIES => prospect::find_companies_run(ctx).await,
-        kind::FIND_PEOPLE => prospect::find_people_run(ctx).await,
         kind::WRITE_EMAILS => write::write_emails_run(ctx).await,
         kind::LINKEDIN_SEQUENCE => write::linkedin_run(ctx).await,
         kind::CLASSIFY_REPLY => replies::classify_run(ctx).await,
@@ -294,6 +288,31 @@ async fn dispatch(ctx: &Ctx) -> anyhow::Result<Outcome> {
         kind::RESEARCH_COMPANIES => research::run(ctx).await,
         kind::PLAYBOOK => playbook::run(ctx).await,
         other => anyhow::bail!("unsupported run kind {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+
+    use super::*;
+
+    // Ignored by default: sqlx::test creates throwaway databases on the DATABASE_URL server, which may come from .env. See CONTRIBUTING.md.
+    #[sqlx::test]
+    #[ignore = "needs Postgres"]
+    async fn queued_runs_of_removed_kinds_fail_without_stopping_the_worker(db: PgPool) {
+        let state = crate::state::tests::state(db.clone());
+        // The company and people finders were removed, but their rows stay in agent_runs and the database still accepts the kinds.
+        for old in ["find_companies", "find_people"] {
+            let id = enqueue(&db, old, None, None, json!({})).await.unwrap();
+            let run = claim(&db).await.unwrap().expect("the queued run is claimed");
+            assert_eq!(run.id, id);
+            execute(state.clone(), run).await;
+            let (status, error): (String, String) = sqlx::query_as("select status, error from agent_runs where id = $1").bind(id).fetch_one(&db).await.unwrap();
+            assert_eq!(status, "failed");
+            assert_eq!(error, format!("unsupported run kind {old}"));
+        }
+        assert!(claim(&db).await.unwrap().is_none());
     }
 }
 

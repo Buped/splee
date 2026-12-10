@@ -3,7 +3,6 @@ mod agent;
 mod auth;
 mod config;
 mod crypto;
-mod directory;
 mod email_lookups;
 mod error;
 mod events;

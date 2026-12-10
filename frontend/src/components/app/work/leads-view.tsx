@@ -206,7 +206,7 @@ export function LeadsView({ projectId, segmentId }: { projectId: string; segment
               </LinkButton>
             }
           >
-            Run &quot;Find people&quot; {segmentId ? "above" : "on a campaign"} and the agent adds decision makers here.
+            Imported leads show here.
           </EmptyState>
         )
       ) : (

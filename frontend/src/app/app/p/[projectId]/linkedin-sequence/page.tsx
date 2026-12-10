@@ -90,7 +90,7 @@ export default function LinkedinPage({ params }: PageProps<"/app/p/[projectId]/l
                 </LinkButton>
               }
             >
-              Leads show up here once they have a LinkedIn profile. Add one in a lead&apos;s window, or find people in a campaign.
+              Leads show up here once they have a LinkedIn profile. Add one in a lead&apos;s window, or import leads with a LinkedIn column.
             </EmptyState>
           </Card>
         ) : (

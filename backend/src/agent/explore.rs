@@ -1,5 +1,5 @@
-//! The explore run: the six-step pipeline from a website to written emails. Steps 1-3 live here,
-//! steps 4-6 in `prospect` and `write`.
+//! The explore run: the four-step pipeline from a website to written emails. Steps 1-3 live here, step 4 in `write`.
+//! Leads are not found by the agent: they come from imports.
 
 use std::collections::HashSet;
 
@@ -8,20 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::prospect;
 use crate::routes::util_input;
 use super::sdk::Call;
 use super::{Ctx, Outcome, write};
 use crate::models::{Project, Segment};
 
-pub const STEP_TITLES: [&str; 6] = [
-    "Research your company",
-    "Explore competitors",
-    "Define campaigns",
-    "Find potential customers",
-    "Find decision makers",
-    "Write personal emails",
-];
+pub const STEP_TITLES: [&str; 4] = ["Research your company", "Explore competitors", "Define campaigns", "Write personal emails"];
 
 pub const SEGMENT_ICONS: [&str; 20] = [
     "building", "store", "hotel", "heart", "palette", "home", "scissors", "briefcase", "graduation-cap", "stethoscope",
@@ -31,9 +23,46 @@ pub const SEGMENT_ICONS: [&str; 20] = [
 pub const EMPLOYEE_RANGES: [&str; 7] = ["1-10", "11-50", "51-200", "201-500", "501-1000", "1001-5000", "5000+"];
 
 pub const RESEARCHER: &str = "You are the research agent of Splee, an outbound sales tool. You research businesses on the public web \
-so a company can find and email B2B customers. Report only what you found on the web or what the user told you. Never invent \
+so a company can email B2B customers. Report only what you found on the web or what the user told you. Never invent \
 companies, domains, people, emails or numbers. When a value is unknown, use an empty string. Be fast: a few well-chosen searches \
 and page fetches beat many. Reply in English unless asked otherwise.";
+
+/// Project-wide ICP limits from `project_settings.targeting`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ProjectTargeting {
+    countries: Vec<String>,
+    exclude_countries: Vec<String>,
+    company_sizes: Vec<String>,
+    exclude_keywords: Vec<String>,
+}
+
+impl ProjectTargeting {
+    pub fn describe(&self) -> String {
+        let mut rules = vec![];
+        if !self.countries.is_empty() {
+            rules.push(format!("Only companies in these countries: {}.", self.countries.join(", ")));
+        }
+        if !self.exclude_countries.is_empty() {
+            rules.push(format!("Never companies in: {}.", self.exclude_countries.join(", ")));
+        }
+        if !self.company_sizes.is_empty() {
+            rules.push(format!("Only companies with these headcounts: {}.", self.company_sizes.join(", ")));
+        }
+        if !self.exclude_keywords.is_empty() {
+            rules.push(format!("Skip companies matching: {}.", self.exclude_keywords.join(", ")));
+        }
+        if rules.is_empty() { String::new() } else { format!("Account-wide rules: {}", rules.join(" ")) }
+    }
+}
+
+pub async fn project_targeting(db: &sqlx::PgPool, project_id: Uuid) -> anyhow::Result<ProjectTargeting> {
+    let value: Option<Value> = sqlx::query_scalar("select targeting from project_settings where project_id = $1")
+        .bind(project_id)
+        .fetch_optional(db)
+        .await?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+}
 
 /// What step 1 learns about the user's business. Stored as `projects.company`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,7 +113,7 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<Outcome> {
     let input: ExploreInput = ctx.input()?;
     let demo = input.mode == "demo";
     let project_id = ctx.project_id()?;
-    let from = input.from_step.unwrap_or(1).clamp(1, 6);
+    let from = input.from_step.unwrap_or(1).clamp(1, 4);
 
     if from == 1 {
         sqlx::query("update projects set status = 'researching' where id = $1 and status in ('ready', 'failed')")
@@ -101,9 +130,8 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<Outcome> {
         tx.commit().await?;
     }
 
-    // EXPLORE_LAST_STEP: stop the pipeline early. 3 keeps research, competitors and campaigns and skips the web-search
-    // prospecting and writing (steps 4-6), which use most of the Claude limit when leads are imported instead.
-    let last = std::env::var("EXPLORE_LAST_STEP").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(6).clamp(1, 6);
+    // EXPLORE_LAST_STEP: stop the pipeline early. 3 keeps research, competitors and campaigns and skips writing (step 4).
+    let last = std::env::var("EXPLORE_LAST_STEP").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(4).clamp(1, 4);
     for step in from..=last {
         let title = STEP_TITLES[step as usize - 1];
         ctx.begin_step(step, title).await?;
@@ -111,8 +139,6 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<Outcome> {
             1 => research_company(ctx, project_id, input.note.as_deref()).await,
             2 => competitors(ctx, project_id).await,
             3 => segments(ctx, project_id).await,
-            4 => prospect::find_companies_for_top_segment(ctx, project_id, if demo { 10 } else { 25 }).await,
-            5 => prospect::find_people_for_top_segment(ctx, project_id, if demo { 6 } else { 20 }).await,
             _ => write::write_for_top_segment(ctx, project_id, if demo { Some(3) } else { None }).await,
         };
         if let Err(e) = result {
@@ -390,7 +416,7 @@ async fn segments(ctx: &Ctx, project_id: Uuid) -> anyhow::Result<()> {
     .bind(project_id)
     .fetch_all(ctx.db())
     .await?;
-    let targeting = prospect::project_targeting(ctx.db(), project_id).await?;
+    let targeting = project_targeting(ctx.db(), project_id).await?;
 
     ctx.log("clustering use cases…").await?;
     let prompt = format!(
@@ -452,7 +478,7 @@ async fn segments(ctx: &Ctx, project_id: Uuid) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The campaign the pipeline works on in steps 4-6.
+/// The campaign the pipeline writes for in step 4.
 pub async fn top_segment(ctx: &Ctx, project_id: Uuid) -> anyhow::Result<Segment> {
     sqlx::query_as::<_, Segment>("select * from segments where project_id = $1 and archived_at is null order by fit_score desc, position limit 1")
         .bind(project_id)
@@ -480,7 +506,7 @@ pub async fn segment_from_prompt_run(ctx: &Ctx) -> anyhow::Result<Outcome> {
     let input: SegmentPromptInput = ctx.input()?;
     let segment = load_segment(ctx, input.segment_id).await?;
     let (project, profile) = load_project(ctx, segment.project_id).await?;
-    let targeting = prospect::project_targeting(ctx.db(), project.id).await?;
+    let targeting = project_targeting(ctx.db(), project.id).await?;
     ctx.log("shaping the campaign…").await?;
     let prompt = format!(
         "Business:\n{}\n{}\n\nThe user wants a campaign for this buyer segment: \"{}\"\n\

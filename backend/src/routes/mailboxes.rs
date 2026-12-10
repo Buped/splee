@@ -442,7 +442,7 @@ mod tests {
         Seeded { state, org, other_org, admin: users[0], member: users[1] }
     }
 
-    fn as_user(user: Uuid, org_id: Uuid, role: &str) -> Auth {
+    fn as_user(user: Uuid, org_id: Uuid, _role: &str) -> Auth {
         Auth { user_id: user, org_id }
     }
 

@@ -194,7 +194,7 @@ export function DuplicateButton({ segment }: { segment: Segment }) {
     try {
       const copy = await api<Segment>(`/segments/${segment.id}/duplicate`, { method: "POST" });
       await mutate((key) => typeof key === "string" && key.startsWith(`/projects/${segment.project_id}/segments`));
-      toast.success(`${copy.name} is a new draft. Find companies or people for it, then start it.`);
+      toast.success(`${copy.name} is a new draft. Import leads into it, then start it.`);
       router.push(`/app/p/${segment.project_id}/segments/${copy.id}`);
     } catch (err) {
       toastError(err);

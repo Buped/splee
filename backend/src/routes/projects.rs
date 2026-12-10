@@ -280,7 +280,7 @@ mod tests {
         Seeded { state, org, user, other_org }
     }
 
-    fn member(s: &Seeded, org_id: Uuid, role: &str) -> Auth {
+    fn member(s: &Seeded, org_id: Uuid, _role: &str) -> Auth {
         Auth { user_id: s.user, org_id }
     }
 

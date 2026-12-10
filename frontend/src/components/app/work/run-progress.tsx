@@ -16,20 +16,16 @@ export const EXPLORE_STEPS = [
   "Research your company",
   "Explore competitors",
   "Define campaigns",
-  "Find potential customers",
-  "Find decision makers",
   "Write personal emails",
 ];
 
 const RUN_TITLES: Partial<Record<RunKind, string>> = {
-  find_companies: "Find companies",
-  find_people: "Find decision makers",
   write_emails: "Write personal emails",
   segment_from_prompt: "Draft campaign",
 };
 
 // Reply classification and LinkedIn runs are short background jobs. Showing them as progress would be noise.
-const VISIBLE_KINDS = new Set<RunKind>(["explore", "find_companies", "find_people", "write_emails", "segment_from_prompt"]);
+const VISIBLE_KINDS = new Set<RunKind>(["explore", "write_emails", "segment_from_prompt"]);
 
 export function isActive(run: AgentRun) {
   return run.status === "queued" || run.status === "running";
