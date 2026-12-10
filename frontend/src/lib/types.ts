@@ -1290,6 +1290,8 @@ export const LEAD_IMPORT_FIELDS: { key: string; label: string }[] = [
   { key: "hook", label: "Hook" },
   { key: "facts", label: "Facts" },
   { key: "notes", label: "Notes" },
+  { key: "email_subject", label: "Email subject" },
+  { key: "email_body", label: "Email body" },
 ];
 
 export interface DealAmounts {

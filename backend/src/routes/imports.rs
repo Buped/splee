@@ -42,6 +42,8 @@ pub(crate) const FIELDS: &[&str] = &[
     "hook",
     "facts",
     "notes",
+    "email_subject",
+    "email_body",
 ];
 
 async fn list(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<Json<Vec<Import>>> {
@@ -125,6 +127,8 @@ pub(crate) fn suggest_field(header: &str) -> Option<&'static str> {
         "hook" => "hook",
         "facts" => "facts",
         "notes" | "note" => "notes",
+        "email subject" | "subject" => "email_subject",
+        "email body" | "body" => "email_body",
         _ => return None,
     })
 }
@@ -195,6 +199,8 @@ async fn import(State(state): State<AppState>, auth: Auth, Path(id): Path<Uuid>,
                 hook: get("hook"),
                 facts: get("facts"),
                 notes: get("notes"),
+                email_subject: get("email_subject"),
+                email_body: get("email_body"),
                 segment_id: upload.segment_id,
                 ..NewLead::default()
             };
@@ -523,6 +529,35 @@ sam@acme.example,,,Sam Lee,Acme,,,,
                 ("sam@acme.example".to_string(), json!({}), String::new()),
             ]
         );
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres"]
+    async fn a_ready_written_email_is_imported_as_the_leads_draft(db: PgPool) {
+        let s = seed(db).await;
+        let csv = "Email,Subject,Body\nada@acme.example,képek a boltotokhoz,\"Sziasztok!\n\nLáttam, hogy ékszereket árultok.\"\nbob@acme.example,,\n";
+        let mapping = br#"{"email": "Email", "email_subject": "Subject", "email_body": "Body"}"#.as_slice();
+        let done = upload(&s, s.org, s.project, &[("file", Some("ready.csv"), csv.as_bytes()), ("mapping", None, mapping)]).await.unwrap();
+        assert_eq!(done.imported, 2);
+        let drafts: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "select e.to_email::text, e.subject, e.body, e.status, e.kind from email_messages e where e.project_id = $1 order by e.to_email",
+        )
+        .bind(s.project)
+        .fetch_all(&s.state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            drafts,
+            [(
+                "ada@acme.example".to_string(),
+                "képek a boltotokhoz".to_string(),
+                "Sziasztok!\n\nLáttam, hogy ékszereket árultok.".to_string(),
+                "draft".to_string(),
+                "initial".to_string()
+            )]
+        );
+        let unwritten = crate::agent::write::leads_without_initial(&s.state.db, s.project, None).await.unwrap();
+        assert_eq!(unwritten.iter().filter_map(|l| l.email.clone()).collect::<Vec<_>>(), ["bob@acme.example"]);
     }
 
     #[sqlx::test]

@@ -50,6 +50,11 @@ pub struct NewLead {
     /// The owner's own notes. The agent never reads them.
     #[serde(default)]
     pub notes: String,
+    /// A first email written before import. With a body, it is kept as the lead's draft and the writer leaves the lead alone.
+    #[serde(default)]
+    pub email_subject: String,
+    #[serde(default)]
+    pub email_body: String,
     /// Only LinkedIn people search sets it.
     #[serde(skip)]
     pub linkedin_provider_id: String,
@@ -85,6 +90,8 @@ struct Columns {
     language: Vec<&'static str>,
     personalization: Vec<serde_json::Value>,
     notes: Vec<String>,
+    draft_subject: Vec<String>,
+    draft_body: Vec<String>,
 }
 
 /// Validates and inserts leads into a project. Invalid, suppressed and duplicate emails are skipped.
@@ -203,6 +210,10 @@ pub async fn insert<'c>(
         cols.language.push(crate::language::parse(&lead.language).map_or("", |l| l.code));
         cols.personalization.push(personalization(&lead.hook, &lead.facts));
         cols.notes.push(lead.notes.trim().to_string());
+        cols.draft_subject.push(lead.email_subject.trim().to_string());
+        cols.draft_body.push(lead.email_body.trim().replace("
+", "
+"));
     }
 
     let ids: Vec<Uuid> = sqlx::query_scalar(
@@ -232,6 +243,23 @@ pub async fn insert<'c>(
     .bind(&cols.notes)
     .fetch_all(&mut *tx)
     .await?;
+    // Ready-written first emails become drafts of the leads this import created, so the writer never rewrites them.
+    if cols.draft_body.iter().any(|b| !b.is_empty()) {
+        sqlx::query(
+            "insert into email_messages (project_id, lead_id, segment_id, direction, kind, step, subject, body, status, to_email, language)
+             select l.project_id, l.id, l.segment_id, 'outbound', 'initial', 0, d.subject, d.body, 'draft', l.email, l.language
+             from unnest($2::text[], $3::text[], $4::text[]) as d(email, subject, body)
+             join leads l on l.project_id = $1 and l.email = d.email::citext and l.id = any($5)
+             where d.body <> ''",
+        )
+        .bind(project_id)
+        .bind(&cols.email)
+        .bind(&cols.draft_subject)
+        .bind(&cols.draft_body)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     let imported = ids.len() as i64;
     Ok(Outcome { imported, skipped: total - imported, errors })
